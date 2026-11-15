@@ -6,6 +6,7 @@
 import Darwin
 import Foundation
 import MLX
+import MLXServeConformance
 import MLXServeCore
 import MLXToolKit
 import MLXZonos3TTS
@@ -97,6 +98,23 @@ func validate(checkpoint: URL?, store: URL?, reference: URL, out: URL) async thr
     check("stream", chunks.map(\.index) == Array(0..<chunks.count) && chunks.filter(\.isFinal).count == 1 && chunks.last?.isFinal == true && streamDiff < 1e-4,
           "\(chunks.count) chunks, first after \(String(format: "%.3f", firstAt ?? -1)) s, \(f(Double(streamed.count) / 44_100)) s audio; vs the same-seed run() max_abs \(streamDiff) (16-bit rounding)")
 
+    // word timings (contract 1.65.0, AB-A-0288): streamed with timingDetail, the chunks' timings concatenate to the
+    // response's (STR-8), every word of the line is timed, in order, inside the audio; same audio as without timings
+    let timed = engine.stream(TTSRequest(text: line, timingDetail: .words, metaData: ["seed": .int(7)]), package: pid)
+    var timedChunks: [TTSStreamChunk] = []
+    for try await chunk in timed.chunks { timedChunks.append(chunk) }
+    let timedResponse = try await timed.completion.value
+    let str8 = StreamingConformance.checkTimingParity(chunks: timedChunks, aggregated: timedResponse.timings, asked: .words)
+    let words = timedResponse.timings?.words ?? []
+    let lineWords = line.split(separator: " ").count
+    let timedAudio = Double(timedChunks.flatMap(\.samples).count) / 44_100
+    let carriers = timedChunks.filter { !($0.timings?.words.isEmpty ?? true) }.count
+    check("word timings, streamed (STR-8)", str8.passed && words.count == lineWords && (words.last?.end ?? .infinity) <= timedAudio + 1e-6
+          && timedChunks.flatMap(\.samples) == streamed,
+          "\(words.count)/\(lineWords) words over \(carriers) chunks, last ends \(f(words.last?.end ?? -1)) s of \(f(timedAudio)) s; audio identical to the untimed stream: \(timedChunks.flatMap(\.samples) == streamed); \(str8.summary.replacingOccurrences(of: "\n", with: " "))")
+    check("declares native streamed word timings", Zonos3Package.manifest.surfaces.first?.ttsControls?.providesWordTimings == true
+          && Zonos3Package.manifest.surfaces.first?.ttsControls?.timings?.streamed == true, "\(String(describing: Zonos3Package.manifest.surfaces.first?.ttsControls?.timings))")
+
     try await run("long", TTSRequest(text: long, metaData: ["seed": .int(7)]), minSeconds: 40)
     let afterLong = physGB().peak
     print("phys peak: short requests \(f(afterShort)) GB (activation \(f(afterShort - resident))), with the long request \(f(afterLong)) GB (activation \(f(afterLong - resident)))")
@@ -109,6 +127,7 @@ func validate(checkpoint: URL?, store: URL?, reference: URL, out: URL) async thr
         ("a target duration", TTSRequest(text: line, targetDuration: 4)),
         ("a second speaker", TTSRequest(text: line, additionalSpeakers: [TTSSpeakerVoice()])),
         ("a negative speaking rate", TTSRequest(text: line, metaData: ["speakingRate": .double(-3)])),
+        ("phoneme timings", TTSRequest(text: line, timingDetail: .phonemes)),
         ("a reference that is not audio", TTSRequest(text: line, voice: VoiceSelector(.referenceAudio(Audio(format: .wav, data: Data([1, 2, 3, 4])))))),
     ]
     for (label, bad) in refusals {

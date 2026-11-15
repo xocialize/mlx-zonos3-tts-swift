@@ -1,8 +1,9 @@
 // Zonos3TTS.swift — the pipeline: prompt rows, generation, incremental decode.
 // Prompt layout and decode rules are ports of zonos3/tts/plan.py + prompt.py (speaker row, condition rows, text rows,
 // codec-matched silence prefill) and zonos3/tts/stream.py (`PrefixDecoder`, `undelay_window`) @ 4c66cea (Zyphra, MIT).
-// First cut: the 192-d embedding voice (or none). Not ported: raw-reference prefix, speaker CFG, LACI, steering,
-// accents, editing, text normalization (text is tokenized as written).
+// First cut: the 192-d embedding voice (or none). Not ported: raw-reference prefix, speaker CFG, LACI rollback / retry,
+// steering, accents, editing, text normalization (text is tokenized as written). LACI's alignment readout is ported for
+// word timings (WordTiming.swift).
 import Foundation
 import MLX
 
@@ -28,6 +29,8 @@ public struct SynthesisOptions: Sendable {
     public var streamCodebooks = 1
     public var chunkFrames = 15
     public var firstChunkFrames = 1
+    /// Word timings from the alignment probe (nil: off; the probe adds two heads' text softmax per row).
+    public var wordTimings: WordTimingConfig? = nil
     public init() {}
 }
 
@@ -39,6 +42,8 @@ public struct SynthesisResult: Sendable {
     public let hitFrameLimit: Bool
     public let firstAudioSeconds: Double
     public let totalSeconds: Double
+    /// Every word of the text with its start and duration in seconds from the first sample (nil: timings were off).
+    public var wordTimings: [WordTiming]? = nil
 }
 
 /// One request's incremental decode (zonos3/tts/stream.py `StreamDecoder` in prefix mode + `PrefixDecoder`): the stream
@@ -173,7 +178,9 @@ public final class Zonos3TTS {
             conditionRows[rows.count] = bucket(i < values.count ? values[i] : nil, name, i)
             rows.append(slot)
         }
-        for id in tokenizer.textIDs(text) { rows.append([Int32](repeating: Int32(c.audioPadID), count: nCB) + [Int32(id)]) }
+        let textStart = rows.count
+        let textIDs = tokenizer.textIDs(text)
+        for id in textIDs { rows.append([Int32](repeating: Int32(c.audioPadID), count: nCB) + [Int32(id)]) }
         // codec-matched silence prefill: `frames` copies of the silence frame, sheared, without the flushed tail
         var prefill: [[Int32]] = []
         for r in 0..<max(0, silencePrefillFrames) {
@@ -182,19 +189,34 @@ public final class Zonos3TTS {
             prefill.append(row); rows.append(row)
         }
         let ids = MLXArray(rows.flatMap { $0 }, [rows.count, nCB + 1])
-        return (PromptRows(ids: ids, speakerRows: speakerRows, conditionRows: conditionRows, prefillFrames: prefill.count), prefill)
+        return (PromptRows(ids: ids, speakerRows: speakerRows, conditionRows: conditionRows, prefillFrames: prefill.count,
+                           textStart: textStart, textLength: textIDs.count), prefill)
+    }
+
+    /// The words of `text` with their positions in the prompt's text span (BOS, the tokens, EOS).
+    public func timedWords(_ text: String) -> TimedWords {
+        let tokens = tokenizer.encodeWithByteRanges(text)
+        let bytes = text.utf8.count
+        return TimedWords(text: text, tokenBytes: [0..<0] + tokens.map(\.bytes) + [bytes..<bytes])
     }
 
     /// Synthesize `text`. `onChunk` receives each PCM chunk as it becomes final (44.1 kHz mono, output gain and soft
-    /// limiter applied); returning false stops the generation.
+    /// limiter applied); returning false stops the generation. With `options.wordTimings`, `onWords` receives after each
+    /// chunk the words whose timing became final (seconds from the first sample; a word can finalize after its audio went
+    /// out), and the result carries all of them.
     /// `onRow` runs once per generated row (15 rows = 1 s of audio) with the row count; what it throws stops the
     /// generation and propagates unchanged (the host's progress and cancellation seam).
     public func synthesize(text: String, speakerEmbedding: [Float]?, options: SynthesisOptions = SynthesisOptions(),
-                           onRow: ((Int) throws -> Void)? = nil, onChunk: (([Float]) -> Bool)? = nil) throws -> SynthesisResult {
+                           onRow: ((Int) throws -> Void)? = nil, onChunk: (([Float]) -> Bool)? = nil,
+                           onWords: (([WordTiming]) -> Void)? = nil) throws -> SynthesisResult {
         let c = lm.config
         let t0 = Date()
         let (prompt, prefill) = try self.prompt(text: text, speakerEmbedding: speakerEmbedding, conditions: options.conditions, silencePrefillFrames: options.silencePrefillFrames)
-        let gen = try RowGenerator(lm: lm, prompt: prompt, sampling: options.sampling, maxTokens: options.maxFrames, seed: options.seed)
+        let tracker = options.wordTimings.map {
+            WordTimingTracker(words: timedWords(text), config: $0, sampleRate: decoder.sampleRate, framesPerSecond: Double(decoder.sampleRate) / Double(decoder.hop))
+        }
+        let probe = options.wordTimings.map { AlignProbe(heads: $0.heads, textStart: prompt.textStart, textLength: prompt.textLength) }
+        let gen = try RowGenerator(lm: lm, prompt: prompt, sampling: options.sampling, maxTokens: options.maxFrames, seed: options.seed, probe: probe)
         let codebooks = decoder.earlyDecode ? min(max(options.streamCodebooks, 1), c.nCodebooks) : c.nCodebooks
         let ps = PrefixStream(stream: try decoder.stream(), nCodebooks: c.nCodebooks, audioPadID: c.audioPadID, hop: decoder.hop,
                               prefillRows: prefill.map { Array($0[0..<c.nCodebooks]) }, chunk: options.chunkFrames, firstChunk: options.firstChunkFrames, codebooks: codebooks)
@@ -203,22 +225,34 @@ public final class Zonos3TTS {
         var first: Double? = nil
         var eos: Int? = nil
         var finished = false, stopped = false
-        func emit(_ raw: [Float]) {
-            guard !raw.isEmpty else { return }
+        var words: [WordTiming] = []
+        func emit(_ raw: [Float], last: Bool = false) {
+            guard !raw.isEmpty || last else { return }
             let out = outputPCM(raw, gain: gain)
-            if first == nil { first = Date().timeIntervalSince(t0) }
-            pcm += out
-            if let onChunk, !onChunk(out) { stopped = true }
+            if !out.isEmpty {
+                if first == nil { first = Date().timeIntervalSince(t0) }
+                pcm += out
+            }
+            if let tracker {
+                tracker.addPCM(out)
+                let fresh = tracker.drain(final: last)
+                words += fresh
+                if !fresh.isEmpty { onWords?(fresh) }
+            }
+            if !out.isEmpty, let onChunk, !onChunk(out) { stopped = true }
         }
         while !finished && !stopped {
             try Task.checkCancellation()
             let r = try gen.next()
             try onRow?(gen.generated)
+            if let readout = r.readout { tracker?.observe(readout: readout) }
             eos = r.eosFrame; finished = r.finished
             emit(try ps.push(r.row, eosFrame: r.eosFrame))
         }
-        if !stopped { emit(try ps.finish()) }
-        return SynthesisResult(pcm: pcm, sampleRate: decoder.sampleRate, generatedRows: gen.generated, eosFrame: eos,
-                               hitFrameLimit: eos == nil && finished, firstAudioSeconds: first ?? 0, totalSeconds: Date().timeIntervalSince(t0))
+        if !stopped { emit(try ps.finish(), last: true) }
+        var result = SynthesisResult(pcm: pcm, sampleRate: decoder.sampleRate, generatedRows: gen.generated, eosFrame: eos,
+                                     hitFrameLimit: eos == nil && finished, firstAudioSeconds: first ?? 0, totalSeconds: Date().timeIntervalSince(t0))
+        if tracker != nil { result.wordTimings = words }
+        return result
     }
 }

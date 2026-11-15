@@ -205,6 +205,94 @@ do {
         for (i, v) in (plan["condition_values"] as! [Int]).enumerated() { cond[condStart + i] = v }
         check("prompt rows", same && prompt.conditionRows == cond && Array(prompt.speakerRows.keys) == [plan["speaker_row"] as! Int],
               "shape \(prompt.ids.shape) vs \(wantIDs.shape), condition rows \(prompt.conditionRows.sorted { $0.key < $1.key }), speaker row \(Array(prompt.speakerRows.keys))")
+    case "--laci-probe":
+        // AB-A-0288: the alignment probe's readout (heads (7,14)+(7,4) summed) against upstream zonos3_mlx on the oracle's
+        // own rows, teacher-forced; and the word positions (Swift tokenizer byte ranges vs upstream character ranges)
+        let root = URL(fileURLWithPath: args[3])
+        let lm = try Zonos3LM(config: config)
+        let tok = try SuperBPETokenizer(url: ckpt.appendingPathComponent("tokenizer.json"))
+        let takes = try FileManager.default.contentsOfDirectory(atPath: root.path).filter { !$0.hasPrefix(".") }.sorted()
+        var worstAbs: Float = 0, worstM = 0.0, worstPos = 0.0, rowsSeen = 0
+        let cfg = WordTimingConfig()
+        for take in takes {
+            let gold = root.appendingPathComponent(take)
+            let meta = try JSONSerialization.jsonObject(with: Data(contentsOf: gold.appendingPathComponent("meta.json"))) as! [String: Any]
+            var cond: [Int: Int] = [:]
+            for (i, v) in (meta["condition_values"] as! [Int]).enumerated() { cond[(meta["condition_token_start"] as! Int) + i] = v }
+            let prompt = PromptRows(ids: try npy(gold, "prompt_ids"), speakerRows: [meta["speaker_row"] as! Int: try npy(gold, "speaker_embedding")],
+                                    conditionRows: cond, prefillFrames: meta["prefill"] as! Int,
+                                    textStart: meta["text_start"] as! Int, textLength: meta["text_len"] as! Int)
+            let rows = try npy(gold, "rows"), want = try npy(gold, "readout")
+            let gen = try RowGenerator(lm: lm, prompt: prompt, maxTokens: rows.shape[0] + 1,
+                                       probe: AlignProbe(heads: cfg.heads, textStart: prompt.textStart, textLength: prompt.textLength))
+            gen.forcedRows = rows
+            var got: [[Float]] = []
+            for _ in 0..<rows.shape[0] { got.append(try gen.next().readout!) }
+            let mine = MLXArray(got.flatMap { $0 }, [got.count, got[0].count])
+            worstAbs = max(worstAbs, maxAbs(mine, want))
+            let T = want.shape[1]
+            let w = want.asArray(Float.self)
+            for r in 0..<got.count {
+                var a = 0.0, b = 0.0, c = 0.0, d = 0.0
+                for t in 0..<T { a += Double(got[r][t]) * Double(t); b += Double(got[r][t]); c += Double(w[r * T + t]) * Double(t); d += Double(w[r * T + t]) }
+                worstM = max(worstM, abs(a / b - c / d))
+            }
+            rowsSeen += got.count
+            // word positions: Swift byte ranges vs upstream character ranges (ASCII lines: equal)
+            let text = meta["text"] as! String
+            let up = (meta["ranges"] as! [[Int]]).map { $0[0]..<$0[1] }
+            let tokens = tok.encodeWithByteRanges(text)
+            let mineWords = TimedWords(text: text, tokenBytes: [0..<0] + tokens.map(\.bytes) + [text.utf8.count..<text.utf8.count])
+            let theirs = TimedWords(text: text, tokenBytes: up)
+            for (x, y) in zip(mineWords.words, theirs.words) { worstPos = max(worstPos, abs(x.position - y.position)) }
+            if mineWords.words.count != theirs.words.count { worstPos = .infinity }
+        }
+        // the centroid is the gated quantity (1 token ~ 4.5 rows); the per-entry bound allows the fp16-stored goldens and
+        // the backbone's 6e-4 drift (S1) through two sharp heads
+        check("probe readout (\(takes.count) takes, \(rowsSeen) rows, teacher-forced)", worstAbs < 5e-2 && worstM < 0.05,
+              String(format: "max abs %.2e (of 2.0), worst centroid diff %.4f tokens", worstAbs, worstM))
+        check("word positions vs upstream ranges", worstPos < 1e-9, String(format: "worst %.2e tokens", worstPos))
+    case "--timings":
+        // synthesize lines with word timings: <ckpt> <lines.tsv: id<TAB>text> <ref 44.1 kHz wav> <out dir> [--seeds 0,1,2] [--stream]
+        guard args.count >= 6 else { err("--timings <checkpoint dir> <lines.tsv> <ref.wav> <out dir> [--seeds 0,1,2]"); exit(2) }
+        let lines = try String(contentsOfFile: args[3], encoding: .utf8).split(separator: "\n").dropFirst().map { $0.split(separator: "\t", maxSplits: 1).map(String.init) }.filter { $0.count == 2 }
+        let out = URL(fileURLWithPath: args[5]); try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+        var seeds: [UInt64] = [0, 1, 2]
+        if let i = args.firstIndex(of: "--seeds") { seeds = args[i + 1].split(separator: ",").map { UInt64($0)! } }
+        let tts = try Zonos3TTS(directory: ckpt)
+        let (samples, sr) = try WAV.read(URL(fileURLWithPath: args[4]))
+        guard sr == 44100 else { err("reference must be 44.1 kHz"); exit(2) }
+        let emb = try tts.embedSpeaker(pcm44100: samples)
+        var manifest: [[String: Any]] = []
+        for line in lines {
+            for seed in seeds {
+                var opt = SynthesisOptions(); opt.seed = seed; opt.wordTimings = WordTimingConfig()
+                var offSeconds: Double? = nil
+                if args.contains("--ab") {  // the same take without the probe first (same seed, same rows)
+                    var plain = opt; plain.wordTimings = nil
+                    offSeconds = try tts.synthesize(text: line[1], speakerEmbedding: emb, options: plain).totalSeconds
+                }
+                var streamed: [WordTiming] = [], chunks = 0, wordsAtChunk: [Int] = []
+                // playback margin: a player starting at the first chunk reaches word w at first + w.start; its timing
+                // arrived at `known` (wall clock) — margin = (first + start) - known, negative = too late
+                let t0 = Date(); var firstWall: Double? = nil; var known: [Double] = []
+                let r = try tts.synthesize(text: line[1], speakerEmbedding: emb, options: opt,
+                                           onChunk: { _ in chunks += 1; if firstWall == nil { firstWall = Date().timeIntervalSince(t0) }; return true },
+                                           onWords: { w in streamed += w; wordsAtChunk.append(chunks); known += w.map { _ in Date().timeIntervalSince(t0) } })
+                let margins = zip(streamed, known).map { (firstWall ?? 0) + $0.start - $1 }
+                let name = "\(line[0])_s\(seed)"
+                try WAV.write(r.pcm, sampleRate: r.sampleRate, to: out.appendingPathComponent(name + ".wav"))
+                let words = r.wordTimings ?? []
+                let secs = Double(r.pcm.count) / Double(r.sampleRate)
+                manifest.append(["name": name, "id": line[0], "seed": seed, "text": line[1], "audio_s": secs, "total_s": r.totalSeconds,
+                                 "first_audio_s": r.firstAudioSeconds, "chunks": chunks, "playback_margin_min_s": margins.min() ?? 0,
+                                 "playback_margins_s": margins, "total_s_without_timings": offSeconds as Any, "streamed_equal": streamed == words,
+                                 "words": words.map { ["text": $0.text, "start": $0.start, "duration": $0.duration] }])
+                print(String(format: "%@: %.2f s audio, %.1fx RT, %d words (streamed equal: %@)%@", name, secs, secs / r.totalSeconds, words.count, streamed == words ? "yes" : "NO",
+                             offSeconds.map { String(format: ", without timings %.1fx RT (%.3f vs %.3f s)", secs / $0, $0, r.totalSeconds) } ?? ""))
+            }
+        }
+        try JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted]).write(to: out.appendingPathComponent("manifest.json"))
     case "--synth":
         guard args.count >= 5 else { err("--synth <checkpoint dir> <out.wav> <text> [--ref ref.wav] [--seed N] [--full] [--runs N]"); exit(2) }
         var ref: String? = nil, seed: UInt64 = 0, full = false, runs = 1

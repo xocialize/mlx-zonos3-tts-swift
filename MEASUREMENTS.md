@@ -62,3 +62,48 @@ error 0 on all six.
 The engine materialized the published checkpoint in 252.6 s (1.28 GB; only the three declared weight files, not the
 full decoder), then passed 27 / 27; resident 1.61 GB, activation 1.17 GB. The downloaded weight files hash-equal the
 local conversion.
+
+## Word timings (0.2.0, AB-A-0288) — 2026-11-15
+
+Yardstick: Qwen3-ForcedAligner-0.6B (bf16, mlx-audio Python; its timestamps sit on an 80 ms grid) run on each take with
+the known text. Lines: the 10 E19 English dub lines, voice = Roxy cloned from `ref_s1.wav` (embedding). Machine: M5 Max,
+shared with other sessions' builds (load average 7–8), so speeds below are paired, not absolute.
+
+**Head choice (upstream oracle, `WIP/zonos3-eval/harness/laci_capture.py` + `laci_score.py`).** Upstream's heads were
+selected on `lm/mect_60k`; the release LM (and this port's PTQ GGUF) is the sibling fine-tune `rate30_20k_r2grpo`. On 30
+oracle takes, every global-attention head's text softmax was read by a teacher-forced pass; rules fitted on seed 0,
+scored on seeds 1–2 (344 words):
+
+| readout | onset median | p90 |
+|---|---|---|
+| upstream's 4 heads (7,11)(7,14)(7,4)(3,6), centroid crossing only | 55 ms | 436 ms |
+| (7,14)+(7,4), crossing only | 38 ms | 179 ms |
+| (7,14)+(7,4) + smoothing + silence snap (−50 dBFS) + tie spread — **shipped** | 27 ms | 76 ms |
+| upstream's 4 heads with the same rules | 38 ms | 206 ms |
+| no probe: onsets by character position over the take | 244 ms | 457 ms |
+
+Quantization: the f16 backbone (converted from `lm/zonos3_mini/model.pth` with upstream's `convert_gguf.py`) read on the
+same rows gives the same score (55.5 vs 55.4 ms median for the 4-head readout); the PTQ vs f16 centroid differs by 0.03
+tokens median, 0.31 p99. The heads survive Q4/Q8.
+
+**This port, end to end** (`zonos3-gates --timings`, fresh takes, 3 seeds × 10 lines, 516 words, scored by
+`harness/score_swift_timings.py`):
+
+| | median | p90 | mean (signed) |
+|---|---|---|---|
+| onset | 32 ms | 81 ms | +0.5 ms |
+| end | 33 ms | 93 ms | +5.5 ms |
+
+No zero-length words; the streamed words equal the whole-request words on all 30 takes. The timeline's origin is the
+first output sample (generated frame 0); upstream's offline decode keeps the 3 silence-prefill frames in front, which is
+why the fitted offset is −0.5 rows here and 2.5 rows on upstream output.
+
+**Cost.** Paired on the same takes (timings off, then on, 20 takes): time ratio median 1.006 (0.92–1.23, noise of the
+shared machine). Through MLXServeEngine (`validate`): resident 1.60 GB, activation 1.22 GB (declared 1.75 + 1.5 GB,
+unchanged).
+
+**Streaming lag.** A word finalizes once the next word's onset is known. With a player starting at the first chunk, every
+word but the first had its timing before playback reached it (median 1.7 s ahead, 172 words); the first word's timing
+arrived 0.01–0.14 s after its start in 10 takes. Delay playback by ~150 ms, or start the mouth on the first chunk.
+
+Aligner speed for reference (Python, warm): 34 ms per 5 s line (bf16), 37 ms (8-bit).

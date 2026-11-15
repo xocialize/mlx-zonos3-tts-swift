@@ -9,7 +9,12 @@ In: the 192-d embedding voice (or no voice), the three condition rows, default s
 decoders, incremental decode with early first chunk, the speaker encoder. The engine package offers `keep2_plain` only
 (the measured configuration), the 27 shipped voices by name, cloning from a clip, and frame streaming.
 
-Out (not ported): raw-reference prefix + its 4 GB encoder and SSL teacher, speaker CFG, LACI and duration targets,
+In since 0.2.0: LACI's alignment readout (`zonos3/tts/probe.py` `readout`, unwindowed) as a word-timing stream
+(`WordTiming.swift`, AB-A-0288). Heads (7, 14) + (7, 4): two of upstream's four `mect_60k` heads, re-picked on the
+released `rate30_20k_r2grpo` LM this port converts.
+
+Out (not ported): raw-reference prefix + its 4 GB encoder and SSL teacher, speaker CFG, LACI rollback / retry (the
+detector, ACI masks, stop boost) and duration targets,
 activation steering, accent adapters, speech editing, phoneme input, **text normalization** (text is tokenized as
 written; upstream normalizes 9 languages with `zyphra-textnorm`).
 
@@ -28,6 +33,8 @@ here; it does not reproduce upstream's takes.
 | S2 prompt | `--s2-prompt`: 32 rows identical, speaker / condition rows identical | PASSED 2026-11-11 |
 | S2 generation | `--s2-gen`: oracle noise, teacher-forced: 1 flipped code of 980 (row 42); free-running identical up to that row | PASSED 2026-11-11 |
 | S2b end to end | 30 takes scored with the fleet scorers — see MEASUREMENTS.md | PASSED 2026-11-11 |
+| T1 probe readout | `--laci-probe`: Swift readout of heads (7,14)+(7,4) vs upstream zonos3_mlx on 4 oracle takes teacher-forced (352 rows): worst centroid diff 0.013 tokens, max abs 2.0e-2 of 2.0; word positions vs upstream's character ranges identical | PASSED 2026-11-15 |
+| T2 timing rules | `swift test --filter WordTimingTests`: the tracker vs `WIP/zonos3-eval/harness/laci_timing_ref.py` on 3 takes, whole request and streamed at three decode lags, 1e-9 | PASSED 2026-11-15 |
 | S7 engine wrap | `MLXZonos3TTS` on `Capability.tts`: `swift test` 25 / 25 (manifest, MAT, CAN, request plane); `zonos3-gates validate` 26 / 26 through MLXServeEngine | PASSED 2026-11-11 |
 
 Gates run as CLI modes on the GPU stream (quantized matmuls are Metal-only).
@@ -45,6 +52,10 @@ quantized tensors' bit widths), `tokenizer.json`.
 "savannah". Declares no emotion, duration or multi-speaker control, so the engine refuses those. metaData: `seed`,
 `temperature`, `topK`, `topP`, `speakingRate`, `loudnessLUFS`, `fmaxHz`, `maxFrames`, `voiceCacheKey`,
 `evictVoiceCacheKeys` (caller-keyed voice cache, 4 keys).
+
+**Word timings (0.2.0, contract 1.65.0):** the surface declares `TTSTimingDeclaration(source: .native, wordResolution:
+1/15, streamed: true)`; `timingDetail: .words` fills `TTSResponse.timings` and the chunks' timings (STR-8 in
+`zonos3-gates validate`); `.phonemes` is refused.
 
 **Published 2026-11-11:** weights `mlx-community/ZONOS3-Mini-swift-ptq` @ `a95067477f04c1feff6c3a16a431a7e409bee72a`
 (without `codec-full/`; LFS SHA-256s equal to the gated local files, and a fresh download through the engine passes

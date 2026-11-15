@@ -15,7 +15,7 @@ let package = Package(
     dependencies: [
         // The fleet's fork, as mlx-engine-swift ≥ 0.74.1 uses it (AB-D-0208): two URLs for one package identity is an error.
         .package(url: "https://github.com/xocialize/mlx-swift", from: "0.32.4"),
-        .package(url: "https://github.com/xocialize/mlx-engine-swift", from: "0.77.0"),
+        .package(url: "https://github.com/xocialize/mlx-engine-swift", from: "0.80.0"),
     ],
     targets: [
         .target(
@@ -46,6 +46,7 @@ let package = Package(
                 "Zonos3Core", "MLXZonos3TTS",
                 .product(name: "MLXToolKit", package: "mlx-engine-swift"),
                 .product(name: "MLXServeCore", package: "mlx-engine-swift"),
+                .product(name: "MLXServeConformance", package: "mlx-engine-swift"),
                 .product(name: "MLX", package: "mlx-swift"),
                 .product(name: "MLXRandom", package: "mlx-swift"),
             ],

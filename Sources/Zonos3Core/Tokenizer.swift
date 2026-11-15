@@ -86,6 +86,28 @@ public final class SuperBPETokenizer {
         return ids
     }
 
+    private lazy var tokenBytes: [Int: Int] = {
+        var m = [Int: Int](minimumCapacity: vocab.count)
+        for (piece, id) in vocab { m[id] = piece.count }  // byte-level pieces: one character per byte
+        return m
+    }()
+
+    /// Token ids of `text` (as `encode`) with each token's UTF-8 byte range in `text`
+    /// (zonos3/tts/span_follow.py `token_char_ranges`, in bytes).
+    public func encodeWithByteRanges(_ text: String) -> [(id: Int, bytes: Range<Int>)] {
+        let ids = encode(text)
+        var out: [(id: Int, bytes: Range<Int>)] = []
+        out.reserveCapacity(ids.count)
+        var at = 0
+        let specialBytes = Dictionary(specials.map { ($0.1, $0.0.utf8.count) }, uniquingKeysWith: { a, _ in a })
+        for id in ids {
+            let n = specialBytes[id] ?? tokenBytes[id] ?? 0
+            out.append((id, at..<(at + n)))
+            at += n
+        }
+        return out
+    }
+
     /// Token ids of `text` without special tokens (`encode(text, add_special_tokens=False)`).
     public func encode(_ text: String) -> [Int] {
         var pieces: [(String, Int?)] = [(text, nil)]

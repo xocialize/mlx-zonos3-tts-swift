@@ -1,5 +1,5 @@
 {
-  "originHash" : "20a9fd2e8d275a0c24c2c48c72f718c9aeb7652dabfcb170d33eaea9b5822895",
+  "originHash" : "acd529931d249075d10fbbd8ec4797f3820648a5b0443614de27fe2f30b9729f",
   "pins" : [
     {
       "identity" : "designscaffold",
@@ -15,8 +15,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/xocialize/mlx-engine-swift",
       "state" : {
-        "revision" : "1a94b708a89b0b6ab9fe17e9efcaec1c39e49b5d",
-        "version" : "0.77.0"
+        "revision" : "c9621dcd2967bc3e9a8a30f90cccf6451444c69e",
+        "version" : "0.80.0"
       }
     },
     {

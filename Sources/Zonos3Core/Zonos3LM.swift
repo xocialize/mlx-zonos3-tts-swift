@@ -1,5 +1,6 @@
 // Zonos3LM.swift — ZONOS3 Mini LM: the GDN / global-attention backbone with Full AttnRes and the latent MoE.
-// A 1:1 port of zonos3_mlx/models/lm.py (Zyphra, MIT) @ 4c66cea, without the probe / accent-adapter paths.
+// A 1:1 port of zonos3_mlx/models/lm.py (Zyphra, MIT) @ 4c66cea, without the accent-adapter path. The alignment probe
+// (zonos3/tts/probe.py `readout`) is ported for timing only: no ACI windows (LACI rollback is not ported).
 // Activations are float32, dense weights float16 (upcast per matmul), quantized mixers / experts stay MLX affine.
 // One sequence per forward: `ids` is [rows, n_codebooks + 1].
 import Foundation
@@ -82,11 +83,28 @@ private func gatedDeltaStep(_ q: MLXArray, _ k: MLXArray, _ v: MLXArray, _ g: ML
     return (y, state)
 }
 
+/// The alignment probe of a forward (zonos3/tts/probe.py, unwindowed): the probed (layer, head) pairs and the BOS..EOS
+/// text rows of the prompt (absolute start, length).
+public struct AlignProbe: Sendable {
+    public var heads: [(layer: Int, head: Int)]
+    public var textStart: Int
+    public var textLength: Int
+    public init(heads: [(layer: Int, head: Int)], textStart: Int, textLength: Int) {
+        self.heads = heads; self.textStart = textStart; self.textLength = textLength
+    }
+}
+
 public final class Zonos3LM {
     public let config: LMConfig
     let f: WeightFile
     /// Optional capture of intermediate tensors (parity gates): name -> array, as upstream's `capture`.
     public var capture: [String: MLXArray]? = nil
+    /// When set, every forward leaves `probeReadout`: per input row, the probed heads' softmax over the text rows summed
+    /// over heads, [rows, text_len] (lazy). The probe reads the queries and text keys the attention already computed;
+    /// the fused attention output is unchanged.
+    public var probe: AlignProbe? = nil
+    public private(set) var probeReadout: MLXArray? = nil
+    private var probeAccumulator: MLXArray? = nil
 
     public init(config: CheckpointConfig, file: String = "lm/model.safetensors") throws {
         let quant = config.quantized(file)
@@ -150,6 +168,20 @@ public final class Zonos3LM {
             keys = k; values = v
         }
         state.kv[layer] = (keys, values)
+        if let probe, keys.shape[1] >= probe.textStart + probe.textLength {
+            let mine = probe.heads.filter { $0.layer == layer }.map(\.head)
+            if !mine.isEmpty {
+                // explicit softmax over the text keys for the probed heads only: q [nh, n, hd] · k[kv(h), text]ᵀ
+                let text = keys[0..., probe.textStart..<(probe.textStart + probe.textLength)]  // [nkv, T, hd]
+                let rep = nh / nkv
+                var acc = probeAccumulator ?? MLXArray.zeros([n, probe.textLength], dtype: .float32)
+                for h in mine {
+                    let logits = matmul(q[h], text[h / rep].T) * Float(pow(Double(hd), -0.5))  // [n, T]
+                    acc = acc + softmax(logits, axis: -1)
+                }
+                probeAccumulator = acc
+            }
+        }
         let need = lo + n
         var mask: MLXArray? = nil
         if n > 1 {
@@ -249,6 +281,7 @@ public final class Zonos3LM {
         let idx = ids.asType(.int32)
         let n = idx.shape[0]
         let lo = state.position
+        probeAccumulator = nil; probeReadout = nil
         guard lo + n <= c.maxSeqlen else { throw Zonos3Error.invalid("\(lo + n) rows exceed the model context \(c.maxSeqlen)") }
         var x = t("audio_embd.0.weight")[idx[0..., 0]]
         for cb in 1..<c.nCodebooks { x = x + t("audio_embd.\(cb).weight")[idx[0..., cb]] }
@@ -304,6 +337,7 @@ public final class Zonos3LM {
         var logits = lin("output", normalized).reshaped(n, c.nCodebooks, c.audioVocab)
         logits = c.lossSoftcap * tanh(logits / c.lossSoftcap)
         save("logits", logits)
+        probeReadout = probeAccumulator; probeAccumulator = nil
         state.position = lo + n
         return logits
     }

@@ -9,13 +9,20 @@ MLXEngine's `tts` capability (27 named voices, cloning from a clip, streaming). 
 engine downloads itself.
 
 ```swift
-// .package(url: "https://github.com/xocialize/mlx-zonos3-tts-swift", from: "0.1.0")
+// .package(url: "https://github.com/xocialize/mlx-zonos3-tts-swift", from: "0.2.0")
 let tts = try Zonos3TTS(directory: checkpointURL)
 let voice = try tts.embedSpeaker(pcm44100: referenceSamples)       // 192-d, or pass nil for no voice
 let result = try tts.synthesize(text: "Hello from ZONOS3 Mini.", speakerEmbedding: voice) { chunk in
     play(chunk); return true                                        // 44.1 kHz mono, as it becomes final
 }
 ```
+
+**Word timings (0.2.0).** `options.wordTimings = WordTimingConfig()` reads ZONOS3's LACI alignment heads during the
+same decode and returns `result.wordTimings` (`[WordTiming(text, start, duration)]`, seconds from the first sample), and
+streams them through `onWords:` as each word becomes final (about one word behind the audio). Against
+Qwen3-ForcedAligner on cloned takes: onsets off by 32 ms median / 81 ms p90, ends 33 / 93 ms. No measured speed cost.
+Through MLXEngine (contract 1.65.0): `TTSRequest(text:…, timingDetail: .words)` fills `TTSResponse.timings` and each
+`TTSStreamChunk.timings`.
 
 What is and is not ported, the gates and the numbers: [PORTING-SPEC.md](PORTING-SPEC.md),
 [MEASUREMENTS.md](MEASUREMENTS.md). Voice cloning scores below the fleet's Character engines (cosine 0.79–0.80 against

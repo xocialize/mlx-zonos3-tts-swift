@@ -106,6 +106,8 @@ public struct GeneratedRow: Sendable {
     public let row: [Int32]  // [n_codebooks + 1], delayed
     public let eosFrame: Int?  // aligned end-of-audio frame in generated rows, once seen
     public let finished: Bool
+    /// The alignment probe's readout of the forward that predicted this row ([text_len], heads summed); nil without a probe.
+    public var readout: [Float]? = nil
 }
 
 /// The single-branch generation loop: prefill the prompt, then one row per `next()`.
@@ -115,6 +117,8 @@ public final class RowGenerator {
     let sampling: Sampling
     let state = LMState()
     var logits: MLXArray  // last row's logits [n_cb, V]
+    var readout: MLXArray?  // the probe readout of the forward that produced `logits` [text_len]
+    let probe: AlignProbe?
     var history: [[Int32]] = []  // generated rows, audio columns
     let hasAudioPrefix: Bool
     var remain: Int
@@ -127,8 +131,9 @@ public final class RowGenerator {
     public var forcedRows: MLXArray? = nil
     public private(set) var generated = 0
 
-    public init(lm: Zonos3LM, prompt: PromptRows, sampling: Sampling = Sampling(), maxTokens: Int = 2000, seed: UInt64 = 0) throws {
+    public init(lm: Zonos3LM, prompt: PromptRows, sampling: Sampling = Sampling(), maxTokens: Int = 2000, seed: UInt64 = 0, probe: AlignProbe? = nil) throws {
         self.lm = lm
+        self.probe = probe
         let c = lm.config
         sampler = RowSampler(config: c, stopID: c.eoaID)
         self.sampling = sampling.clamped(nCodebooks: c.nCodebooks, codebookSize: c.codebookSize)
@@ -138,9 +143,12 @@ public final class RowGenerator {
         let last = prompt.ids[n - 1, 0..<c.nCodebooks].asArray(Int32.self)
         hasAudioPrefix = last.contains { Int($0) != c.audioPadID }
         key = MLXRandom.key(seed)
+        lm.probe = probe
         let out = try lm.forward(prompt.ids, state: state, speakerRows: prompt.speakerRows, conditionRows: prompt.conditionRows)
         logits = out[n - 1]
-        eval(logits, state.arrays())
+        readout = lm.probeReadout.map { $0[n - 1] }
+        lm.probe = nil
+        eval([logits] + (readout.map { [$0] } ?? []) + state.arrays())
     }
 
     public var isFinished: Bool { remain <= 0 || countdown == 0 }
@@ -172,10 +180,15 @@ public final class RowGenerator {
         let sampled = sampler.sample(logits, noise: noise, sampling, repetition: repetition, stopBlocked: stopBlocked, totalGenerated: total, hasAudioPrefix: hasAudioPrefix)
         // queue the next forward on the lazy sample, then read the token back (upstream's `ahead`)
         let input = forcedRows.map { $0[total].asType(.int32) } ?? sampled
+        lm.probe = probe
         let out = try lm.forward(input.expandedDimensions(axis: 0), state: state)
+        let nextReadout = lm.probeReadout.map { $0[0] }
+        lm.probe = nil
         let nextLogits = out[0]
-        asyncEval([sampled, nextLogits] + state.arrays())
+        asyncEval([sampled, nextLogits] + (nextReadout.map { [$0] } ?? []) + state.arrays())
         let token = sampled.asArray(Int32.self)
+        let rowReadout = readout?.asArray(Float.self)
+        readout = nextReadout
         history.append(Array((forcedRows == nil ? token : input.asArray(Int32.self))[0..<nCB]))
         generated += 1
         remain -= 1
@@ -189,7 +202,7 @@ public final class RowGenerator {
             if countdown == 0 { finished = true }
         }
         logits = nextLogits
-        return GeneratedRow(row: token, eosFrame: eosFrame >= 0 ? eosFrame : nil, finished: finished)
+        return GeneratedRow(row: token, eosFrame: eosFrame >= 0 ? eosFrame : nil, finished: finished, readout: rowReadout)
     }
 }
 
@@ -199,7 +212,11 @@ public struct PromptRows {
     public let speakerRows: [Int: MLXArray]
     public let conditionRows: [Int: Int]
     public let prefillFrames: Int
-    public init(ids: MLXArray, speakerRows: [Int: MLXArray], conditionRows: [Int: Int], prefillFrames: Int) {
+    /// The BOS..EOS text rows: absolute start row and length (the alignment probe's text span).
+    public var textStart = 0
+    public var textLength = 0
+    public init(ids: MLXArray, speakerRows: [Int: MLXArray], conditionRows: [Int: Int], prefillFrames: Int, textStart: Int = 0, textLength: Int = 0) {
         self.ids = ids; self.speakerRows = speakerRows; self.conditionRows = conditionRows; self.prefillFrames = prefillFrames
+        self.textStart = textStart; self.textLength = textLength
     }
 }

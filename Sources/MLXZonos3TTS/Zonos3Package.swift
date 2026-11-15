@@ -27,6 +27,12 @@ import Zonos3Core
 /// - `speakingRate` (double, UTF-8 bytes per second, ~6.5–29), `loudnessLUFS` (double), `fmaxHz` (double): the model's
 ///   three bucketed acoustic conditions; absent = the model's "unknown" bucket.
 /// - `maxFrames` (int, default 2000 = 133 s): generation cap, 15 frames per second of audio.
+///
+/// **Word timings (contract 1.65.0).** `TTSRequest.timingDetail = .words` fills `TTSResponse.timings` and, streamed,
+/// each chunk's `timings` with the words that became final with it (a word finalizes once the next one starts, so it
+/// may describe audio from an earlier chunk). They come from LACI's alignment heads in the same decode, at no measured
+/// cost; against Qwen3-ForcedAligner, onsets are off by 32 ms median / 81 ms p90 (MEASUREMENTS.md). Words are the
+/// request text's whitespace words (trimmed of punctuation). No phonemes.
 /// - `voiceCacheKey` (string) and `evictVoiceCacheKeys` (string or array of strings): below.
 ///
 /// **Voice cache (MES Base §13 rules 4 and 6; the mlx-qwen3-tts-swift 0.7.0 API).** Without
@@ -87,7 +93,11 @@ public final class Zonos3Package: ModelPackage, StreamEmitting {
                         + "out. Streams PCM chunks as frames are generated. metaData: seed, temperature, topK, topP, speakingRate "
                         + "(UTF-8 bytes per second), loudnessLUFS, fmaxHz, maxFrames, voiceCacheKey, evictVoiceCacheKeys.",
                     modes: [.neutral],
-                    streaming: .audioChunk
+                    streaming: .audioChunk,
+                    // contract 1.65.0: word timings from the LACI alignment probe, in the same decode (AB-A-0288); on
+                    // the 15 Hz frame grid, each word on the chunk where it became final (about one word behind)
+                    controls: TTSControls(timings: TTSTimingDeclaration(source: .native, phonemeAlphabet: nil,
+                                                                        wordResolution: 1.0 / 15, streamed: true))
                 )
             ]
         )
@@ -190,6 +200,10 @@ public final class Zonos3Package: ModelPackage, StreamEmitting {
 
         var index = 0
         var pending: [Float]? = nil  // one chunk held back so the last one can carry isFinal
+        var finalWords: [WordTiming] = []  // words final since the last emitted chunk: they ride the next one
+        func timings(_ words: [WordTiming]) -> TTSTimings? {
+            plan.timings ? TTSTimings(words: words.map { TTSWordTiming(text: $0.text, start: $0.start, duration: $0.duration) }) : nil
+        }
         let result: SynthesisResult
         do {
             result = try tts.synthesize(
@@ -200,23 +214,33 @@ public final class Zonos3Package: ModelPackage, StreamEmitting {
                 },
                 onChunk: { chunk in
                     if let emit {
-                        if let held = pending { emit(TTSStreamChunk(samples: held, sampleRate: Self.sampleRate, index: index, isFinal: false)); index += 1 }
+                        if let held = pending {
+                            emit(TTSStreamChunk(samples: held, sampleRate: Self.sampleRate, index: index, isFinal: false,
+                                                timings: finalWords.isEmpty ? nil : timings(finalWords)))
+                            finalWords = []
+                            index += 1
+                        }
                         pending = chunk
                     }
                     return true
-                })
+                },
+                onWords: { finalWords += $0 })
         } catch let error as Zonos3Error {
             throw Zonos3PackageError.synthesisFailed(error.description)
         }
         try Task.checkCancellation()
-        if let emit { emit(TTSStreamChunk(samples: pending ?? [], sampleRate: Self.sampleRate, index: index, isFinal: true)) }
+        if let emit {
+            emit(TTSStreamChunk(samples: pending ?? [], sampleRate: Self.sampleRate, index: index, isFinal: true,
+                                timings: finalWords.isEmpty ? nil : timings(finalWords)))
+        }
         RunProgress.report(.postprocess)
         MLX.Memory.clearCache()
-        return Self.response(result.pcm)
+        return Self.response(result.pcm, timings: result.wordTimings.flatMap(timings))
     }
 
-    nonisolated static func response(_ samples: [Float]) -> TTSResponse {
-        TTSResponse(audio: Audio(format: .wav, data: Zonos3AudioIO.encodeWAV16(samples: samples, sampleRate: sampleRate), sampleRate: sampleRate, channels: 1))
+    nonisolated static func response(_ samples: [Float], timings: TTSTimings? = nil) -> TTSResponse {
+        TTSResponse(audio: Audio(format: .wav, data: Zonos3AudioIO.encodeWAV16(samples: samples, sampleRate: sampleRate), sampleRate: sampleRate, channels: 1),
+                    timings: timings)
     }
 
     /// The request's text and options (everything but the voice), judged without weights.
@@ -226,9 +250,12 @@ public final class Zonos3Package: ModelPackage, StreamEmitting {
         public let temperature: Double, topP: Double
         public let topK: Int, maxFrames: Int
         public let speakingRate: Double?, loudnessLUFS: Double?, fmaxHz: Double?
+        /// `timingDetail` asked for word timings (the probe runs only then).
+        public var timings = false
 
         var options: SynthesisOptions {
             var o = SynthesisOptions()
+            if timings { o.wordTimings = WordTimingConfig() }
             o.seed = seed; o.maxFrames = maxFrames
             o.sampling.temperature = temperature; o.sampling.topK = topK; o.sampling.topP = topP
             o.conditions = Conditions(loudnessLUFS: loudnessLUFS, fmaxHz: fmaxHz, speakingRate: speakingRate)
@@ -243,6 +270,7 @@ public final class Zonos3Package: ModelPackage, StreamEmitting {
         if req.emotion != nil { throw PackageError.unsupportedRequestFeature("emotion — this surface declares no emotion control") }
         if req.targetDuration != nil { throw PackageError.unsupportedRequestFeature("targetDuration — this surface declares no duration control; use metaData.speakingRate") }
         if let extra = req.additionalSpeakers, !extra.isEmpty { throw PackageError.unsupportedRequestFeature("additionalSpeakers — a single-voice surface") }
+        if req.timingDetail == .phonemes { throw PackageError.unsupportedRequestFeature("timingDetail .phonemes — this surface times words only") }
         let m = req.metaData
         func positive(_ key: String) throws -> Double? {
             guard let v = m.doubleValue(key) else { return nil }
@@ -256,10 +284,12 @@ public final class Zonos3Package: ModelPackage, StreamEmitting {
             guard v.isFinite else { throw PackageError.unsupportedRequestFeature("metaData.loudnessLUFS must be a number") }
             loudness = v
         }
-        return Plan(text: text, seed: seed,
+        var plan = Plan(text: text, seed: seed,
                     temperature: max(m.doubleValue("temperature") ?? 0.75, 1e-6), topP: min(max(m.doubleValue("topP") ?? 0.69, 0), 1),
                     topK: max(1, m.intValue("topK") ?? 80), maxFrames: min(max(1, m.intValue("maxFrames") ?? defaultMaxFrames), 9000),
                     speakingRate: try positive("speakingRate"), loudnessLUFS: loudness, fmaxHz: try positive("fmaxHz"))
+        plan.timings = req.timingDetail != nil
+        return plan
     }
 
     // MARK: - Voice

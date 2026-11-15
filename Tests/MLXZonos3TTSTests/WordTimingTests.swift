@@ -1,4 +1,4 @@
-// WordTimingTests.swift — the word-timing tracker against its reference (WIP/zonos3-eval/harness/laci_timing_ref.py) on
+// WordTimingTests.swift — the word-timing tracker against its reference (Tools/laci/laci_timing_ref.py) on
 // three oracle takes (Fixtures/word-timing: the summed (7, 14) + (7, 4) readouts of upstream zonos3_mlx on the PTQ LM,
 // the takes' frame levels and the reference's words). Pure Swift: no kernel runs.
 

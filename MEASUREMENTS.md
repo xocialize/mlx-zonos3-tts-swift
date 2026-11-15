@@ -69,7 +69,7 @@ Yardstick: Qwen3-ForcedAligner-0.6B (bf16, mlx-audio Python; its timestamps sit 
 the known text. Lines: the 10 E19 English dub lines, voice = Roxy cloned from `ref_s1.wav` (embedding). Machine: M5 Max,
 shared with other sessions' builds (load average 7–8), so speeds below are paired, not absolute.
 
-**Head choice (upstream oracle, `WIP/zonos3-eval/harness/laci_capture.py` + `laci_score.py`).** Upstream's heads were
+**Head choice (upstream oracle, `Tools/laci/laci_capture.py` + `laci_score.py`).** Upstream's heads were
 selected on `lm/mect_60k`; the release LM (and this port's PTQ GGUF) is the sibling fine-tune `rate30_20k_r2grpo`. On 30
 oracle takes, every global-attention head's text softmax was read by a teacher-forced pass; rules fitted on seed 0,
 scored on seeds 1–2 (344 words):
@@ -87,7 +87,7 @@ same rows gives the same score (55.5 vs 55.4 ms median for the 4-head readout); 
 tokens median, 0.31 p99. The heads survive Q4/Q8.
 
 **This port, end to end** (`zonos3-gates --timings`, fresh takes, 3 seeds × 10 lines, 516 words, scored by
-`harness/score_swift_timings.py`):
+`Tools/laci/score_swift_timings.py`):
 
 | | median | p90 | mean (signed) |
 |---|---|---|---|

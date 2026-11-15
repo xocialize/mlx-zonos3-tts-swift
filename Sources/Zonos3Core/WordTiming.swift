@@ -2,7 +2,7 @@
 // Upstream's LACI (zonos3/tts/laci.py, arXiv 2609.16989) reads the reading position from alignment heads to catch skips
 // and stalls. This port uses the same readout (zonos3/tts/probe.py `readout`: the probed heads' softmax over the text
 // rows, summed, centroid) as a timing stream. The rules below were fitted against Qwen3-ForcedAligner on the PTQ release
-// LM and are mirrored 1:1 by the reference WIP/zonos3-eval/harness/laci_timing_ref.py (parity: Tests/WordTimingTests):
+// LM and are mirrored 1:1 by the reference Tools/laci/laci_timing_ref.py (parity: Tests/WordTimingTests):
 //   trace   s_i = clamp(median(m_{i-2...i}), s_{i-1}, s_{i-1} + 1), m_i the centroid of generated row i's readout
 //   onset   the row where s crosses (word position + lead), interpolated, plus `offsetRows`, at 15 rows/s
 //   silence an onset inside a frame below `silenceDBFS` moves to the next voiced frame

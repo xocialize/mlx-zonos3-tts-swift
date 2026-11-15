@@ -34,7 +34,7 @@ here; it does not reproduce upstream's takes.
 | S2 generation | `--s2-gen`: oracle noise, teacher-forced: 1 flipped code of 980 (row 42); free-running identical up to that row | PASSED 2026-11-11 |
 | S2b end to end | 30 takes scored with the fleet scorers — see MEASUREMENTS.md | PASSED 2026-11-11 |
 | T1 probe readout | `--laci-probe`: Swift readout of heads (7,14)+(7,4) vs upstream zonos3_mlx on 4 oracle takes teacher-forced (352 rows): worst centroid diff 0.013 tokens, max abs 2.0e-2 of 2.0; word positions vs upstream's character ranges identical | PASSED 2026-11-15 |
-| T2 timing rules | `swift test --filter WordTimingTests`: the tracker vs `WIP/zonos3-eval/harness/laci_timing_ref.py` on 3 takes, whole request and streamed at three decode lags, 1e-9 | PASSED 2026-11-15 |
+| T2 timing rules | `swift test --filter WordTimingTests`: the tracker vs `Tools/laci/laci_timing_ref.py` on 3 takes, whole request and streamed at three decode lags, 1e-9 | PASSED 2026-11-15 |
 | S7 engine wrap | `MLXZonos3TTS` on `Capability.tts`: `swift test` 25 / 25 (manifest, MAT, CAN, request plane); `zonos3-gates validate` 26 / 26 through MLXServeEngine | PASSED 2026-11-11 |
 
 Gates run as CLI modes on the GPU stream (quantized matmuls are Metal-only).

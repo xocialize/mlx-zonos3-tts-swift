@@ -2,6 +2,7 @@ import Foundation
 import MLX
 import MLXToolKit
 import Zonos3Core
+import Zonos3TextNorm
 
 /// Zyphra's ZONOS3-Mini on the canonical `tts` surface: real-time multilingual speech at 44.1 kHz mono, in one of 27
 /// shipped voices or a voice cloned from a reference clip (E30; operator approval AB-D-0225).
@@ -48,8 +49,10 @@ public final class Zonos3Package: ModelPackage, StreamEmitting {
     /// (`zonos3-gates validate`, M5 Max, 2026-11-11; MEASUREMENTS.md): resident = phys after `prepare`, 1.60 GB in all
     /// three runs; activation = the lifetime peak over the validate requests minus the resident, 1.16 – 1.19 GB — the same with
     /// a 68 s request as with 6 s ones (the decode is incremental), and it includes one reference-clip embedding.
-    /// Declared with the fleet's margins rounded up: 1.75 + 1.5 GB.
-    nonisolated static let int4ResidentBytes: UInt64 = 1_750_000_000
+    /// Text update (2026-12-23): 1.64 GB resident before any text is normalized. The normalizer's grammars then stay in the
+    /// process, also after an unload: 56 MB for English, 118 MB for five languages, 0.56 GB for all 43.
+    /// Declared: 1.9 + 1.5 GB (covers the measured 2.84 GB peak plus every language).
+    nonisolated static let int4ResidentBytes: UInt64 = 1_900_000_000
     nonisolated static let int4PeakActivationBytes: UInt64 = 1_500_000_000
 
     public nonisolated static let sampleRate = 44_100
@@ -66,8 +69,8 @@ public final class Zonos3Package: ModelPackage, StreamEmitting {
             license: LicenseDeclaration(
                 weightLicense: .apache2, portCodeLicense: .mit,
                 notices: [
-                    LicenseNotice(text: "Text is spoken as written: there is no text normalization, so write numbers, dates and "
-                                  + "abbreviations out.", display: .informational),
+                    LicenseNotice(text: "Without metaData.language, text is spoken as written: write numbers, dates and abbreviations out. "
+                                  + "With it, text is normalized by zyphra-textnorm (MIT, Apache-2.0 and Unicode-3.0; NOTICE.md).", display: .informational),
                     LicenseNotice(text: "Voice cloning is approximate (speaker similarity below the fleet's Character engines). Clone a "
                                   + "voice only with its owner's consent.", display: .informational),
                 ]),
@@ -89,9 +92,13 @@ public final class Zonos3Package: ModelPackage, StreamEmitting {
                         + "with first audio in tens of milliseconds. 27 named voices across English, French, German, Hindi, Italian, "
                         + "Korean, Mandarin, Portuguese, Spanish and Telugu (voice.named, e.g. savannah, jett, rupert, gaspard, "
                         + "meilin; 'none' = no voice), or a voice cloned from voice.referenceAudio with no transcript (approximate: "
-                        + "below the Character engines). The model covers 43 languages. Text is spoken as written — write numbers "
-                        + "out. Streams PCM chunks as frames are generated. metaData: seed, temperature, topK, topP, speakingRate "
-                        + "(UTF-8 bytes per second), loudnessLUFS, fmaxHz, maxFrames, voiceCacheKey, evictVoiceCacheKeys.",
+                        + "below the Character engines). The model covers 43 languages. metaData.language (en, fr, pt-BR, …) reads "
+                        + "numbers, dates and symbols out and steadies one- and two-word texts (those arrive as one chunk); without "
+                        + "it text is spoken as written. In the text, U+E003…U+E006 after a word ask for a pause, shortest to longest "
+                        + "(measured about 0.3 to 0.7 s, well under the nominal 0.25 to 2 s), and "
+                        + "U+E000 IPA U+E001 pronounces a word. Word timings name the normalized words. Streams PCM chunks as frames are generated. metaData: seed, temperature, topK, topP, speakingRate "
+                        + "(UTF-8 bytes per second), loudnessLUFS, fmaxHz, maxFrames, language, textNormalization, shortText, "
+                        + "startImmediately (booleans), voiceCacheKey, evictVoiceCacheKeys.",
                     modes: [.neutral],
                     streaming: .audioChunk,
                     // contract 1.65.0: word timings from the LACI alignment probe, in the same decode (AB-A-0288); on
@@ -106,6 +113,8 @@ public final class Zonos3Package: ModelPackage, StreamEmitting {
     private let configuration: Configuration
     private var tts: Zonos3TTS?
     private var voices: [String: [Float]] = [:]
+    /// Built on the first request that normalizes; it memoizes inside.
+    private var normalizer: TextNormalizer?
     private var voiceCache = VoiceFeatureCache<CachedVoice>(capacity: Zonos3Package.voiceCacheCapacity)
     /// How many reference clips were embedded (tests: the cache's effect).
     private(set) var embeddingBuilds = 0
@@ -152,6 +161,7 @@ public final class Zonos3Package: ModelPackage, StreamEmitting {
 
     public func unload() async {
         tts = nil
+        normalizer = nil
         voices = [:]
         voiceCache.removeAll()
         MLX.Memory.clearCache()   // release the retained MLX pool so eviction frees RSS
@@ -195,6 +205,9 @@ public final class Zonos3Package: ModelPackage, StreamEmitting {
         }
         guard let tts else { throw PackageError.notLoaded }
         let plan = try Self.plan(req)
+        let (text, language) = try spokenText(plan, tts: tts)
+        var options = plan.options
+        options.language = language
         let embedding = try voice(req, tts: tts)
         try Task.checkCancellation()
 
@@ -207,7 +220,7 @@ public final class Zonos3Package: ModelPackage, StreamEmitting {
         let result: SynthesisResult
         do {
             result = try tts.synthesize(
-                text: plan.text, speakerEmbedding: embedding, options: plan.options,
+                text: text, speakerEmbedding: embedding, options: options,
                 onRow: { rows in
                     RunProgress.report(.generate, step: rows)
                     try Task.checkCancellation()
@@ -252,11 +265,14 @@ public final class Zonos3Package: ModelPackage, StreamEmitting {
         public let speakingRate: Double?, loudnessLUFS: Double?, fmaxHz: Double?
         /// `timingDetail` asked for word timings (the probe runs only then).
         public var timings = false
+        /// The text's language as the caller named it; nil: the text is spoken as written.
+        public var language: String? = nil
+        public var textNormalization = true, shortText = true, startImmediately = false
 
         var options: SynthesisOptions {
             var o = SynthesisOptions()
             if timings { o.wordTimings = WordTimingConfig() }
-            o.seed = seed; o.maxFrames = maxFrames
+            o.seed = seed; o.maxFrames = maxFrames; o.shortText = shortText
             o.sampling.temperature = temperature; o.sampling.topK = topK; o.sampling.topP = topP
             o.conditions = Conditions(loudnessLUFS: loudnessLUFS, fmaxHz: fmaxHz, speakingRate: speakingRate)
             return o
@@ -289,7 +305,51 @@ public final class Zonos3Package: ModelPackage, StreamEmitting {
                     topK: max(1, m.intValue("topK") ?? 80), maxFrames: min(max(1, m.intValue("maxFrames") ?? defaultMaxFrames), 9000),
                     speakingRate: try positive("speakingRate"), loudnessLUFS: loudness, fmaxHz: try positive("fmaxHz"))
         plan.timings = req.timingDetail != nil
+        func flag(_ key: String, _ fallback: Bool) throws -> Bool {
+            guard let v = m[key] else { return fallback }
+            guard case .bool(let b) = v else { throw PackageError.unsupportedRequestFeature("metaData.\(key) must be true or false") }
+            return b
+        }
+        plan.textNormalization = try flag("textNormalization", true)
+        plan.shortText = try flag("shortText", true)
+        plan.startImmediately = try flag("startImmediately", false)
+        if let v = m["language"] {
+            guard case .string(let name) = v else { throw PackageError.unsupportedRequestFeature("metaData.language must be a language name or code") }
+            plan.language = name.trimmingCharacters(in: .whitespaces).isEmpty ? nil : name
+        }
         return plan
+    }
+
+    // MARK: - Text
+
+    /// The text the model reads (normalized in the request's language, opened by the start marker when asked) and the
+    /// language's code. `tables` nil: a checkpoint converted before the text rows, where the language has no effect.
+    private func spokenText(_ plan: Plan, tts: Zonos3TTS) throws -> (text: String, language: String?) {
+        func checked(_ text: String) throws -> String {  // malformed markers are the request's fault: refused before any work
+            do { _ = try tts.tokenizer.spanTokens(text, tables: tts.text) } catch let error as Zonos3Error {
+                throw PackageError.unsupportedRequestFeature("text — \(error.description)")
+            }
+            return text
+        }
+        _ = try checked(plan.text)
+        guard let tables = tts.text else {
+            if plan.startImmediately { throw PackageError.unsupportedRequestFeature("metaData.startImmediately — this checkpoint has no start token") }
+            return (plan.text, nil)
+        }
+        var text = plan.text, code: String? = nil
+        if let name = plan.language {
+            guard let language = tables.language(name) else {
+                throw PackageError.unsupportedRequestFeature("metaData.language \"\(name)\" — the languages are: \(tables.languages.map(\.code).joined(separator: ", "))")
+            }
+            code = language.code
+            if plan.textNormalization {
+                if normalizer == nil { normalizer = TextNormalizer() }
+                text = normalizer!.normalize(text, language: language.normalizer).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { throw PackageError.unsupportedRequestFeature("text — nothing to speak once normalized") }
+            }
+        }
+        if plan.startImmediately && text.unicodeScalars.first != TextMarkers.start { text = String(TextMarkers.start) + text }
+        return (try checked(text), code)
     }
 
     // MARK: - Voice

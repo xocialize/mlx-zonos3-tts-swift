@@ -126,6 +126,6 @@ public final class SuperBPETokenizer {
         return pieces.flatMap { $0.1.map { [$0] } ?? encodePlain($0.0) }
     }
 
-    /// The text column of a prompt: [2] + (ids + 4) + [3].
-    public func textIDs(_ text: String) -> [Int] { [2] + encode(text).map { $0 + 4 } + [3] }
+    /// The text column of a prompt: [2] + (ids + 4) + [3], with the marker ids of `tables` (TextMarkers.swift).
+    public func textIDs(_ text: String, tables: TextTables? = nil) throws -> [Int] { [2] + (try spanTokens(text, tables: tables).map(\.id)) + [3] }
 }

@@ -1,9 +1,10 @@
 // Zonos3TTS.swift — the pipeline: prompt rows, generation, incremental decode.
 // Prompt layout and decode rules are ports of zonos3/tts/plan.py + prompt.py (speaker row, condition rows, text rows,
-// codec-matched silence prefill) and zonos3/tts/stream.py (`PrefixDecoder`, `undelay_window`) @ 4c66cea (Zyphra, MIT).
+// codec-matched silence prefill) and zonos3/tts/stream.py (`PrefixDecoder`, `undelay_window`) @ 4c66cea, with the extra
+// text rows and short texts @ afa8e4b (Zyphra, MIT).
 // First cut: the 192-d embedding voice (or none). Not ported: raw-reference prefix, speaker CFG, LACI rollback / retry,
-// steering, accents, editing, text normalization (text is tokenized as written). LACI's alignment readout is ported for
-// word timings (WordTiming.swift).
+// steering, accents, editing. The text is tokenized as given: normalization is the caller's (Zonos3TextNorm). LACI's
+// alignment readout is ported for word timings (WordTiming.swift) and short texts (ShortText.swift).
 import Foundation
 import MLX
 
@@ -22,7 +23,13 @@ public struct SynthesisOptions: Sendable {
     public var conditions = Conditions()
     public var seed: UInt64 = 0
     public var maxFrames = 2000
-    public var silencePrefillFrames = 3
+    /// nil: 3, or none for a text that opens with the start marker (which asks for speech from the first frame).
+    public var silencePrefillFrames: Int? = nil
+    /// The text's language (any name `TextTables.language` knows). Short-text handling needs it; nil leaves it off.
+    public var language: String? = nil
+    /// A text of one or two words is generated before a filler sentence and cut from it. Its audio arrives in one piece,
+    /// once the cut is known.
+    public var shortText = true
     public var headroomDB: Double? = nil
     /// Early partial-frame decode of the first chunk: a frame is decoded once its first `streamCodebooks` codebooks
     /// arrived (n_codebooks = complete frames only).
@@ -44,6 +51,13 @@ public struct SynthesisResult: Sendable {
     public let totalSeconds: Double
     /// Every word of the text with its start and duration in seconds from the first sample (nil: timings were off).
     public var wordTimings: [WordTiming]? = nil
+    /// How a short text ended (nil: an ordinary take).
+    public var shortText: ShortTextOutcome? = nil
+}
+
+public struct ShortTextOutcome: Sendable, Equatable {
+    /// Frames kept; `clean`: cut at a silence rather than where the reading reached the filler.
+    public let frames: Int, clean: Bool, attempts: Int
 }
 
 /// One request's incremental decode (zonos3/tts/stream.py `StreamDecoder` in prefix mode + `PrefixDecoder`): the stream
@@ -136,6 +150,8 @@ public final class Zonos3TTS {
     public private(set) var speakerEncoder: SpeakerEncoder?
     let checkpoint: CheckpointConfig
     public var sampleRate: Int { decoder.sampleRate }
+    /// The extra text rows, languages and short-text tables; nil in a checkpoint converted before them.
+    public var text: TextTables? { checkpoint.text }
 
     /// `directory`: a converted checkpoint (Tools/convert_gguf.py). `fullDecoder`: the `full_mr` head instead of
     /// `keep2_plain`. The speaker encoder loads on first use.
@@ -161,7 +177,7 @@ public final class Zonos3TTS {
     }
 
     /// Prompt rows: [speaker row] [condition rows] [text rows] [silence prefill rows].
-    public func prompt(text: String, speakerEmbedding: [Float]?, conditions: Conditions = Conditions(), silencePrefillFrames: Int = 3) throws -> (PromptRows, [[Int32]]) {
+    public func prompt(text: String, speakerEmbedding: [Float]?, conditions: Conditions = Conditions(), silencePrefillFrames: Int? = nil) throws -> (PromptRows, [[Int32]]) {
         let c = lm.config, nCB = c.nCodebooks
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw Zonos3Error.invalid("text is empty") }
         let slot = [Int32](repeating: Int32(c.audioPadID), count: nCB) + [Int32(c.textVocab)]
@@ -179,11 +195,12 @@ public final class Zonos3TTS {
             rows.append(slot)
         }
         let textStart = rows.count
-        let textIDs = tokenizer.textIDs(text)
+        let textIDs = try tokenizer.textIDs(text, tables: self.text)
+        let silence = silencePrefillFrames ?? (TextMarkers.hasStart(text) ? 0 : 3)
         for id in textIDs { rows.append([Int32](repeating: Int32(c.audioPadID), count: nCB) + [Int32(id)]) }
         // codec-matched silence prefill: `frames` copies of the silence frame, sheared, without the flushed tail
         var prefill: [[Int32]] = []
-        for r in 0..<max(0, silencePrefillFrames) {
+        for r in 0..<max(0, silence) {
             var row = slot
             for j in 0...min(r, nCB - 1) { row[j] = Int32(c.silenceFrame[j]) }
             prefill.append(row); rows.append(row)
@@ -194,8 +211,8 @@ public final class Zonos3TTS {
     }
 
     /// The words of `text` with their positions in the prompt's text span (BOS, the tokens, EOS).
-    public func timedWords(_ text: String) -> TimedWords {
-        let tokens = tokenizer.encodeWithByteRanges(text)
+    public func timedWords(_ text: String) throws -> TimedWords {
+        let tokens = try tokenizer.spanTokens(text, tables: self.text)
         let bytes = text.utf8.count
         return TimedWords(text: text, tokenBytes: [0..<0] + tokens.map(\.bytes) + [bytes..<bytes])
     }
@@ -211,12 +228,17 @@ public final class Zonos3TTS {
                            onWords: (([WordTiming]) -> Void)? = nil) throws -> SynthesisResult {
         let c = lm.config
         let t0 = Date()
-        let (prompt, prefill) = try self.prompt(text: text, speakerEmbedding: speakerEmbedding, conditions: options.conditions, silencePrefillFrames: options.silencePrefillFrames)
-        let tracker = options.wordTimings.map {
-            WordTimingTracker(words: timedWords(text), config: $0, sampleRate: decoder.sampleRate, framesPerSecond: Double(decoder.sampleRate) / Double(decoder.hop))
+        var short: ShortTextPrompt? = nil
+        var shortHeads: [(layer: Int, head: Int)] = []
+        if options.shortText, let name = options.language, let tables = self.text, let language = tables.language(name), let heads = tables.alignmentHeads[language.code] {
+            short = try shortTextPrompt(text, language: language.code, tokenizer: tokenizer, tables: tables)
+            shortHeads = heads.map { ($0[0], $0[1]) }
         }
-        let probe = options.wordTimings.map { AlignProbe(heads: $0.heads, textStart: prompt.textStart, textLength: prompt.textLength) }
-        let gen = try RowGenerator(lm: lm, prompt: prompt, sampling: options.sampling, maxTokens: options.maxFrames, seed: options.seed, probe: probe)
+        let (prompt, prefill) = try self.prompt(text: short?.text ?? text, speakerEmbedding: speakerEmbedding, conditions: options.conditions, silencePrefillFrames: options.silencePrefillFrames)
+        let tracker = try options.wordTimings.map {
+            WordTimingTracker(words: try timedWords(text), config: $0, sampleRate: decoder.sampleRate, framesPerSecond: Double(decoder.sampleRate) / Double(decoder.hop))
+        }
+        let probe = (short == nil ? options.wordTimings?.heads : shortHeads).map { AlignProbe(heads: $0, textStart: prompt.textStart, textLength: prompt.textLength) }
         let codebooks = decoder.earlyDecode ? min(max(options.streamCodebooks, 1), c.nCodebooks) : c.nCodebooks
         let ps = PrefixStream(stream: try decoder.stream(), nCodebooks: c.nCodebooks, audioPadID: c.audioPadID, hop: decoder.hop,
                               prefillRows: prefill.map { Array($0[0..<c.nCodebooks]) }, chunk: options.chunkFrames, firstChunk: options.firstChunkFrames, codebooks: codebooks)
@@ -225,6 +247,7 @@ public final class Zonos3TTS {
         var first: Double? = nil
         var eos: Int? = nil
         var finished = false, stopped = false
+        var pcmHeld: [Float] = []
         var words: [WordTiming] = []
         func emit(_ raw: [Float], last: Bool = false) {
             guard !raw.isEmpty || last else { return }
@@ -241,6 +264,24 @@ public final class Zonos3TTS {
             }
             if !out.isEmpty, let onChunk, !onChunk(out) { stopped = true }
         }
+        var generatedRows = 0
+        if let short {
+            let take = try shortTake(short, prompt: prompt, probe: probe!, options: options, onRow: onRow)
+            generatedRows = take.generated; eos = take.end; finished = true
+            // the take is final: only the kept frames reach the decoder
+            for r in take.rows {
+                if let readout = r.readout { tracker?.observe(readout: readout) }
+                pcmHeld += try ps.push(r.row, eosFrame: take.end)
+            }
+            pcmHeld += try ps.finish()
+            emit(pcmHeld, last: true)
+            var result = SynthesisResult(pcm: pcm, sampleRate: decoder.sampleRate, generatedRows: generatedRows, eosFrame: eos,
+                                         hitFrameLimit: eos == nil, firstAudioSeconds: first ?? 0, totalSeconds: Date().timeIntervalSince(t0))
+            if tracker != nil { result.wordTimings = words }
+            result.shortText = take.outcome
+            return result
+        }
+        let gen = try RowGenerator(lm: lm, prompt: prompt, sampling: options.sampling, maxTokens: options.maxFrames, seed: options.seed, probe: probe)
         while !finished && !stopped {
             try Task.checkCancellation()
             let r = try gen.next()
@@ -254,5 +295,34 @@ public final class Zonos3TTS {
                                      hitFrameLimit: eos == nil && finished, firstAudioSeconds: first ?? 0, totalSeconds: Date().timeIntervalSince(t0))
         if tracker != nil { result.wordTimings = words }
         return result
+    }
+
+    /// A short text's take: regenerated with another seed while it runs into the filler (laci.py: seed + 1000 per retake).
+    private func shortTake(_ short: ShortTextPrompt, prompt: PromptRows, probe: AlignProbe, options: SynthesisOptions,
+                           onRow: ((Int) throws -> Void)?) throws -> (rows: [GeneratedRow], end: Int?, generated: Int, outcome: ShortTextOutcome?) {
+        let tables = self.text!.shortText, c = lm.config
+        var total = 0, attempt = 0
+        while true {
+            let gen = try RowGenerator(lm: lm, prompt: prompt, sampling: options.sampling, maxTokens: options.maxFrames, seed: options.seed &+ UInt64(1000 * attempt), probe: probe)
+            var cut = ShortCut(tables: tables, fillerToken: short.fillerToken, nCodebooks: c.nCodebooks, codebookSize: c.codebookSize)
+            var rows: [GeneratedRow] = [], eos: Int? = nil
+            while cut.decided == nil {
+                try Task.checkCancellation()
+                let r = try gen.next()
+                total += 1
+                try onRow?(total)
+                // upstream reads its decode steps only: the prompt's own forward, which predicts row 0, gives no reading
+                if !rows.isEmpty, let p = r.readout { cut.observe(reading: p.indices.max { p[$0] < p[$1] }!, frame: rows.count) }
+                rows.append(r); eos = r.eosFrame
+                cut.observe(row: r.row)
+                if r.finished { break }
+            }
+            attempt += 1
+            if case .runOn? = cut.decided, attempt <= tables.maxRetries { continue }
+            guard let end = cut.end(eosFrame: eos) else { return (rows, eos, total, nil) }
+            var clean = false
+            if case .cut? = cut.decided { clean = true }
+            return (rows, end, total, ShortTextOutcome(frames: end, clean: clean, attempts: attempt))
+        }
     }
 }

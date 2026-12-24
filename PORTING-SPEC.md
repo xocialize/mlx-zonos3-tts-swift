@@ -13,10 +13,19 @@ In since 0.2.0: LACI's alignment readout (`zonos3/tts/probe.py` `readout`, unwin
 (`WordTiming.swift`, AB-A-0288). Heads (7, 14) + (7, 4): two of upstream's four `mect_60k` heads, re-picked on the
 released `rate30_20k_r2grpo` LM this port converts.
 
+In since 0.3.0 (2026-12-23, AB-T-0780, upstream `afa8e4b`): the 143 extra text rows `zonos-text-extra/1`
+(138 pronunciation, 1 start, 4 pause; `TextMarkers.swift`), short texts (`ShortText.swift`: a filler sentence after a one-
+or two-word text, cut on the language's alignment heads), and text normalization with `zyphra-textnorm` 0.3.2 (the version
+upstream Mini pins; `Zonos3TextNorm`, a static library built by `Tools/build_textnorm.sh`). Differences from upstream: a
+short text runs without the LACI detector (only run-ons are retaken); normalization and short texts need a language, and
+without one the text is spoken as written.
+
+The sampler needed no change: upstream's `1b56a3d8` corrects its ggml server to match the reference; its MLX sampler, the
+one ported here, is identical at `4c66ceac` and `afa8e4b`.
+
 Out (not ported): raw-reference prefix + its 4 GB encoder and SSL teacher, speaker CFG, LACI rollback / retry (the
 detector, ACI masks, stop boost) and duration targets,
-activation steering, accent adapters, speech editing, phoneme input, **text normalization** (text is tokenized as
-written; upstream normalizes 9 languages with `zyphra-textnorm`).
+activation steering, accent adapters, speech editing (and its LoRA).
 
 Seeds: upstream draws sampling noise from a `torch.Generator`; this port draws from MLXRandom. A seed is reproducible
 here; it does not reproduce upstream's takes.
@@ -35,7 +44,10 @@ here; it does not reproduce upstream's takes.
 | S2b end to end | 30 takes scored with the fleet scorers — see MEASUREMENTS.md | PASSED 2026-11-11 |
 | T1 probe readout | `--laci-probe`: Swift readout of heads (7,14)+(7,4) vs upstream zonos3_mlx on 4 oracle takes teacher-forced (352 rows): worst centroid diff 0.013 tokens, max abs 2.0e-2 of 2.0; word positions vs upstream's character ranges identical | PASSED 2026-11-15 |
 | T2 timing rules | `swift test --filter WordTimingTests`: the tracker vs `Tools/laci/laci_timing_ref.py` on 3 takes, whole request and streamed at three decode lags, 1e-9 | PASSED 2026-11-15 |
-| S7 engine wrap | `MLXZonos3TTS` on `Capability.tts`: `swift test` 25 / 25 (manifest, MAT, CAN, request plane); `zonos3-gates validate` 26 / 26 through MLXServeEngine | PASSED 2026-11-11 |
+| X1 markers | `--text`: 7 texts vs upstream's MLX runtime on `backbone-ptq-edit.gguf` (same shared weights and rows, asserted by `Tools/oracle_text.py`): ids and byte ranges equal; logits rel 3.6e-4 – 2.3e-2, each within upstream's own drift when the same prompt is split over two forwards (2.6e-3 – 5.3e-2). As whole requests (speaker, condition and prefill rows): rows equal, last-row logits rel ≤ 8.1e-4, argmax 10 / 10 on all 7. 8 malformed texts refused | PASSED 2026-12-23 |
+| X2 normalizer | `--normalize`: 264 texts over the 44 language codes equal to the Python wheel 0.3.2 | PASSED 2026-12-23 |
+| X3 short texts | `--text`: 220 prompts (130 short) equal, filler token included; `--short-replay`: upstream's `laci-replay` cut and run-on fixtures end on the same frame | PASSED 2026-12-23 |
+| S7 engine wrap | `MLXZonos3TTS` on `Capability.tts`: `swift test` 35 / 35 (manifest, MAT, CAN, request plane, text update); `zonos3-gates validate` 43 / 43 through MLXServeEngine | PASSED 2026-11-11, again with the text update 2026-12-23 |
 
 Gates run as CLI modes on the GPU stream (quantized matmuls are Metal-only).
 
@@ -43,7 +55,8 @@ Gates run as CLI modes on the GPU stream (quantized matmuls are Metal-only).
 
 `lm/model.safetensors` (backbone: Q4_0 experts, Q8_0 mixers and logits head as MLX affine, group 32, exact repack),
 `codec/` (`keep2_plain`), `codec-full/` (`full_mr`), `speaker_encoder/`, `config.json` (every GGUF metadata key +
-quantized tensors' bit widths), `tokenizer.json`.
+quantized tensors' bit widths), `tokenizer.json`. `Tools/add_text_rows.py` adds `lm/text_rows.safetensors` and
+`config.json` `text`; every other file stays byte-identical. A checkpoint without them still loads and refuses markers.
 
 ## Engine package (`MLXZonos3TTS`)
 
@@ -51,7 +64,8 @@ quantized tensors' bit widths), `tokenizer.json`.
 (27 ids from `voices.json`, "none" for no voice), `.referenceAudio` (192-d embedding, no transcript), `.auto` =
 "savannah". Declares no emotion, duration or multi-speaker control, so the engine refuses those. metaData: `seed`,
 `temperature`, `topK`, `topP`, `speakingRate`, `loudnessLUFS`, `fmaxHz`, `maxFrames`, `voiceCacheKey`,
-`evictVoiceCacheKeys` (caller-keyed voice cache, 4 keys).
+`evictVoiceCacheKeys` (caller-keyed voice cache, 4 keys); `language` (turns on normalization and short texts),
+`textNormalization`, `shortText`, `startImmediately` (booleans). Word timings name the normalized words.
 
 **Word timings (0.2.0, contract 1.65.0):** the surface declares `TTSTimingDeclaration(source: .native, wordResolution:
 1/15, streamed: true)`; `timingDetail: .words` fills `TTSResponse.timings` and the chunks' timings (STR-8 in
@@ -61,5 +75,12 @@ quantized tensors' bit widths), `tokenizer.json`.
 (without `codec-full/`; LFS SHA-256s equal to the gated local files, and a fresh download through the engine passes
 `zonos3-gates validate-store` 27 / 27); code `xocialize/mlx-zonos3-tts-swift` v0.1.0.
 
-Download globs name each weight directory (`lm/*.safetensors` …): a glob without a `/` also matches on the basename, and
+**0.3.0, published 2026-12-24:** the same repository @ `6cfab0bb03478def1ac81efdf01735b96679417c` (adds
+`lm/text_rows.safetensors` and `config.json` `text`; the three weight files are unchanged). Fresh download through the
+engine: `validate-store` 44 / 44. A store filled by 0.2.0 is reported incomplete, fetches only the changed files and passes
+too: the text rows are named in full in `Zonos3Configuration.files`, because the old store already satisfies
+`lm/*.safetensors`. The normalizer's static library is a release asset (`ZyphraTextNorm.xcframework.zip`), pinned by
+checksum in `Package.swift`.
+
+Download globs name each weight directory (`codec/*.safetensors` …): a glob without a `/` also matches on the basename, and
 a bare `model.safetensors` would pull the 2.2 GB full decoder as well. The backbone lives in `lm/` for that reason.

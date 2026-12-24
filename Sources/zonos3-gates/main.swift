@@ -4,6 +4,7 @@
 import Foundation
 import MLX
 import Zonos3Core
+import Zonos3TextNorm
 
 func err(_ s: String) { FileHandle.standardError.write((s + "\n").data(using: .utf8)!) }
 func npy(_ dir: URL, _ rel: String) throws -> MLXArray { try NPY.load(dir.appendingPathComponent(rel + ".npy")) }
@@ -186,10 +187,87 @@ do {
         var bad = 0
         for case let item as [String: Any] in meta["tokenizer"] as! [Any] {
             let text = item["text"] as! String, want = (item["ids"] as! [NSNumber]).map(\.intValue)
-            let got = tok.textIDs(text)
+            let got = try tok.textIDs(text)
             if got != want { bad += 1; print("   MISMATCH \(text.debugDescription)\n     want \(want)\n     got  \(got)") }
         }
         check("tokenizer ids (\((meta["tokenizer"] as! [Any]).count) texts)", bad == 0, "\(bad) mismatched")
+    case "--text":
+        // pause / start / pronunciation markers and short-text prompts against upstream @ afa8e4b (Tools/oracle_text.py)
+        let gold = URL(fileURLWithPath: args[3])
+        let meta = try JSONSerialization.jsonObject(with: Data(contentsOf: gold.appendingPathComponent("meta.json"))) as! [String: Any]
+        let tok = try SuperBPETokenizer(url: ckpt.appendingPathComponent("tokenizer.json"))
+        guard let tables = config.text else { throw Zonos3Error.missing("config.json text") }
+        let lm = try Zonos3LM(config: config)
+        for (i, item) in (meta["texts"] as! [[String: Any]]).enumerated() {
+            let text = item["text"] as! String, tokens = try tok.spanTokens(text, tables: tables), n = text.utf8.count
+            let same = [2] + tokens.map(\.id) + [3] == (item["ids"] as! [Int])
+            let ranges = [[0, 0]] + tokens.map { [$0.bytes.lowerBound, $0.bytes.upperBound] } + [[n, n]]
+            let ids = try npy(gold, "ids_\(i)"), want = try npy(gold, "logits_\(i)")
+            let got = try lm.forward(ids, state: LMState())[0..., 0..., 0..<4097]
+            let r = relErr(got, want), tol = max(2e-3, Float((item["split_drift"] as! NSNumber).doubleValue))  // upstream against itself, prompt split
+            check("markers \(i)", same && ranges == (item["bytes"] as! [[Int]]) && r < tol, String(format: "ids %@, ranges %@, logits rel %.3e (tolerance %.1e)", same ? "equal" : "DIFFER", ranges == (item["bytes"] as! [[Int]]) ? "equal" : "DIFFER", r, tol))
+        }
+        // the same texts as whole requests: speaker row, condition rows, silence prefill
+        let tts = try Zonos3TTS(directory: ckpt)
+        let emb = try npy(gold, "speaker_embedding").asArray(Float.self)
+        for (i, item) in (meta["texts"] as! [[String: Any]]).enumerated() {
+            let (prompt, _) = try tts.prompt(text: item["text"] as! String, speakerEmbedding: emb)
+            let ids = try npy(gold, "request_ids_\(i)"), want = try npy(gold, "request_logits_\(i)")
+            let same = prompt.ids.shape == ids.shape && (prompt.ids .== ids).all().item(Bool.self)
+            guard same else { check("request \(i)", false, "rows differ: \(prompt.ids.shape) vs \(ids.shape)"); continue }
+            let got = try tts.lm.forward(prompt.ids, state: LMState(), speakerRows: prompt.speakerRows, conditionRows: prompt.conditionRows)
+            let last = got[got.shape[0] - 1][0..., 0..<4097]
+            let r = relErr(last, want), agree = (argMax(last, axis: -1) .== argMax(want, axis: -1)).asType(.int32).sum().item(Int32.self)
+            check("request \(i)", r < 2e-3 && agree == 10, String(format: "rows equal, prefill \(prompt.prefillFrames), last-row logits rel %.3e, argmax %d/10", r, agree))
+        }
+        var accepted = 0
+        for item in meta["refused"] as! [[String: Any]] { if (try? tok.spanTokens(item["text"] as! String, tables: tables)) != nil { accepted += 1; print("   ACCEPTED \((item["text"] as! String).debugDescription)") } }
+        check("malformed markers refused", accepted == 0, "\((meta["refused"] as! [Any]).count) texts")
+        check("markers refused without the rows", (try? tok.spanTokens("Wait.\u{E003} Now.", tables: nil)) == nil, "")
+        var bad = 0
+        for item in meta["short"] as! [[String: Any]] {
+            let got = try shortTextPrompt(item["text"] as! String, language: item["language"] as! String, tokenizer: tok, tables: tables)
+            if got?.text != item["prompt"] as? String || got?.fillerToken != item["filler"] as? Int { bad += 1; print("   MISMATCH \(item) got \(String(describing: got))") }
+        }
+        check("short-text prompts", bad == 0, "\((meta["short"] as! [Any]).count) texts, \(bad) mismatched")
+    case "--normalize":
+        // the linked normalizer against upstream's Python wheel of the same version, every server language
+        let gold = URL(fileURLWithPath: args[3])
+        let meta = try JSONSerialization.jsonObject(with: Data(contentsOf: gold.appendingPathComponent("meta.json"))) as! [String: Any]
+        guard let tables = config.text else { throw Zonos3Error.missing("config.json text") }
+        let normalizer = TextNormalizer(), items = meta["normalize"] as! [[String: Any]]
+        var bad = 0
+        let t0 = Date()
+        for item in items {
+            let got = normalizer.normalize(item["text"] as! String, language: tables.language(item["language"] as! String)!.normalizer)
+            if got != item["out"] as! String { bad += 1; print("   MISMATCH \(item["language"]!) \((item["text"] as! String).debugDescription)\n     want \(item["out"]!)\n     got  \(got)") }
+        }
+        check("normalizer (\(tables.languages.count) languages, \(items.count) texts)", bad == 0, "\(bad) mismatched, \(String(format: "%.0f", Date().timeIntervalSince(t0) * 1000)) ms; \(tables.languages.filter { TextNormalizer.supports($0.normalizer) }.count) codes have a grammar, \(Set(tables.languages.map(\.normalizer)).count) languages")
+        print(String(format: "phys_footprint with every language used: %.0f MB", physGB().now * 1000))
+    case "--short-replay":
+        // upstream's laci-replay fixtures (servers/ggml/tests/fixtures/laci-replay), the short-text takes: same end, same frames
+        let dir = URL(fileURLWithPath: args[3])
+        guard let tables = config.text else { throw Zonos3Error.missing("config.json text") }
+        for name in ["short_text_cut", "short_text_run_on"] {
+            func load(_ kind: String) throws -> [String: Any] { try JSONSerialization.jsonObject(with: Data(contentsOf: dir.appendingPathComponent("\(name).\(kind).json"))) as! [String: Any] }
+            let trace = try load("trace"), want = try load("expected")
+            let nCB = trace["n_codebooks"] as! Int, prefill = trace["n_prefill"] as! Int
+            var end: Int? = nil, runOns = 0, clean = false
+            for attempt in trace["attempts"] as! [[String: Any]] {
+                var cut = ShortCut(tables: tables.shortText, fillerToken: trace["short_text"] as! Int, nCodebooks: nCB, codebookSize: 4096)
+                let steps = attempt["steps"] as! [[NSNumber]], rows = attempt["codes"] as! [[NSNumber]]
+                for k in rows.indices where cut.decided == nil {
+                    if k > 0 && k <= steps.count { cut.observe(reading: steps[k - 1][0].intValue, frame: k) }  // step k reads for row k
+                    let row = rows[k].map(\.int32Value)
+                    cut.observe(row: row)
+                }
+                end = cut.end(eosFrame: nil)
+                if case .runOn? = cut.decided { runOns += 1 } else { clean = true; break }
+            }
+            let wantEnd = want["end"] as! [Any]
+            check(name, end.map { $0 + prefill } == (wantEnd[1] as! Int) && clean == (wantEnd[0] as! String == "short_text"),
+                  "kept \(String(describing: end)) frames after \(runOns) run-ons, upstream ends \(wantEnd)")
+        }
     case "--s2-prompt":
         // the Swift prompt builder against the oracle's rows (speaker embedding from the Swift encoder)
         let gold = URL(fileURLWithPath: args[3])
@@ -295,7 +373,7 @@ do {
         try JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted]).write(to: out.appendingPathComponent("manifest.json"))
     case "--synth":
         guard args.count >= 5 else { err("--synth <checkpoint dir> <out.wav> <text> [--ref ref.wav] [--seed N] [--full] [--runs N]"); exit(2) }
-        var ref: String? = nil, seed: UInt64 = 0, full = false, runs = 1
+        var ref: String? = nil, seed: UInt64 = 0, full = false, runs = 1, language: String? = nil, shortText = true
         var i = 5
         while i < args.count {
             switch args[i] {
@@ -303,6 +381,8 @@ do {
             case "--seed": seed = UInt64(args[i + 1])!; i += 2
             case "--runs": runs = Int(args[i + 1])!; i += 2
             case "--full": full = true; i += 1
+            case "--language": language = args[i + 1]; i += 2
+            case "--no-short": shortText = false; i += 1
             default: err("unknown option \(args[i])"); exit(2)
             }
         }
@@ -318,11 +398,11 @@ do {
             err(String(format: "speaker embedding in %.2f s", Date().timeIntervalSince(t1)))
         }
         for run in 0..<runs {
-            var opt = SynthesisOptions(); opt.seed = seed + UInt64(run)
+            var opt = SynthesisOptions(); opt.seed = seed + UInt64(run); opt.language = language; opt.shortText = shortText
             let r = try tts.synthesize(text: args[4], speakerEmbedding: emb, options: opt)
             let secs = Double(r.pcm.count) / Double(r.sampleRate)
             print(String(format: "run %d seed %llu: %.2f s audio, %d rows, eos %@, first audio %.3f s, total %.3f s (%.1fx real time)%@",
-                         run, opt.seed, secs, r.generatedRows, r.eosFrame.map(String.init) ?? "none", r.firstAudioSeconds, r.totalSeconds, secs / r.totalSeconds, r.hitFrameLimit ? " HIT FRAME LIMIT" : ""))
+                         run, opt.seed, secs, r.generatedRows, r.eosFrame.map(String.init) ?? "none", r.firstAudioSeconds, r.totalSeconds, secs / r.totalSeconds, (r.hitFrameLimit ? " HIT FRAME LIMIT" : "") + (r.shortText.map { " short text: \($0)" } ?? "")))
             let out = runs == 1 ? args[3] : args[3].replacingOccurrences(of: ".wav", with: "_\(run).wav")
             try WAV.write(r.pcm, sampleRate: r.sampleRate, to: URL(fileURLWithPath: out))
         }

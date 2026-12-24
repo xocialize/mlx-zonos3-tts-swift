@@ -28,9 +28,9 @@ public struct Zonos3Configuration: PackageConfiguration, ModelStorable, QuantCon
         self.modelsRootDirectory = modelsRootDirectory; self.cacheLimitBytes = cacheLimitBytes
     }
 
-    /// The published checkpoint (2026-11-11): hash-equal to the gated local conversion, verified from a fresh download.
+    /// The published checkpoint (2026-12-24, with the text rows): hash-equal to the gated local conversion, verified from a fresh download.
     public static let repo = "mlx-community/ZONOS3-Mini-swift-ptq"
-    public static let revisionPin: String? = "a95067477f04c1feff6c3a16a431a7e409bee72a"
+    public static let revisionPin: String? = "6cfab0bb03478def1ac81efdf01735b96679417c"
     public static let isPublished = true
     /// The upstream repository and revision the converter read.
     public static let upstreamRepo = "Zyphra/ZONOS3-Mini"
@@ -54,8 +54,10 @@ public struct Zonos3Configuration: PackageConfiguration, ModelStorable, QuantCon
 extension Zonos3Configuration: WeightSourcing {
     /// The files `Zonos3TTS` opens with the small decoder. `codec-full/` (the 2.2 GB `full_mr` decoder) is excluded:
     /// every weight glob names its directory, because a glob without a `/` also matches on the basename alone and a bare
-    /// `model.safetensors` would pull all four.
-    public static let files = ["config.json", "tokenizer.json", "voices.json", "lm/*.safetensors", "codec/*.safetensors", "speaker_encoder/*.safetensors"]
+    /// `model.safetensors` would pull all four. The text rows are named in full: a store that holds the first release would
+    /// satisfy `lm/*.safetensors` with its one file, and the upgrade would never be downloaded.
+    public static let files = ["config.json", "tokenizer.json", "voices.json", "lm/model.safetensors", "lm/text_rows.safetensors",
+                               "codec/*.safetensors", "speaker_encoder/*.safetensors"]
     /// Representative file for the missing-probe (the last component `load()` opens).
     static let probe = "voices.json"
 
@@ -87,6 +89,7 @@ extension Zonos3Configuration: WeightSourcing {
 extension Zonos3Configuration: WeightPrewarming {
     public var prewarmPaths: [URL] {
         guard let dir = resolvedDirectory(storeRoot: modelsRootDirectory) else { return [] }
-        return [dir.appendingPathComponent("lm/model.safetensors"), dir.appendingPathComponent("codec/model.safetensors")]
+        // The engine's `needsDownload` asks for these files first; the small text rows are here so that a 0.2.0 store says yes.
+        return ["lm/model.safetensors", "lm/text_rows.safetensors", "codec/model.safetensors"].map { dir.appendingPathComponent($0) }
     }
 }

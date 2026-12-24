@@ -114,6 +114,13 @@ public final class Zonos3LM {
                 || name.hasPrefix("audio_embd.") || name.hasPrefix("text_embd.") || name.hasPrefix("cond_embd.")
         }
         let meta = Meta(try config.meta(file), arch: "zonos3")
+        if let text = config.text {
+            let url = config.root.appendingPathComponent("lm/text_rows.safetensors")
+            guard let rows = try Device.withDefaultDevice(.cpu, { try loadArrays(url: url) })["rows"] else { throw Zonos3Error.missing("lm/text_rows.safetensors rows") }
+            try text.validate(textVocab: try meta.int("text_vocab"), rows: rows.shape[0])
+            guard try f.table("text_embd.weight").shape[0] == (try meta.int("text_vocab")) + 1 else { throw Zonos3Error.invalid("the text table already has extra rows") }
+            try f.append(rows, to: "text_embd.weight")
+        }
         self.config = try LMConfig(meta: meta, textEmbdRows: try f.table("text_embd.weight").shape[0])
     }
 

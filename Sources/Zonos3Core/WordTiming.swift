@@ -51,10 +51,10 @@ public struct TimedWords: Sendable {
         textBytes = utf8.count
         var i = text.startIndex
         while i < text.endIndex {
-            while i < text.endIndex && text[i].isWhitespace { i = text.index(after: i) }
+            while i < text.endIndex && Self.isBreak(text[i]) { i = text.index(after: i) }
             guard i < text.endIndex else { break }
             var j = i
-            while j < text.endIndex && !text[j].isWhitespace { j = text.index(after: j) }
+            while j < text.endIndex && !Self.isBreak(text[j]) { j = text.index(after: j) }
             let piece = text[i..<j]
             let keep: (Character) -> Bool = { $0.isLetter || $0.isNumber || $0 == "'" }
             if let a = piece.firstIndex(where: keep), let z = piece.lastIndex(where: keep) {
@@ -63,11 +63,18 @@ public struct TimedWords: Sendable {
                 for (t, r) in tokenBytes.enumerated() where !r.isEmpty && r.contains(b) {
                     position = Double(t) + Double(b - r.lowerBound) / Double(r.count); break
                 }
-                out.append(Word(text: String(text[a...z]), firstByte: b, position: position))
+                var spoken = String.UnicodeScalarView()  // a pronunciation group is timed as one word, its IPA without the markers
+                spoken.append(contentsOf: text[a...z].unicodeScalars.filter { !TextMarkers.isMarker($0) })
+                out.append(Word(text: String(spoken), firstByte: b, position: position))
             }
             i = j
         }
         words = out
+    }
+
+    /// Whitespace, or a pause / start marker (U+E002 and up; the pronunciation group markers stay inside their word).
+    private static func isBreak(_ c: Character) -> Bool {
+        c.isWhitespace || c.unicodeScalars.first.map { $0 != TextMarkers.phonemeOpen && $0 != TextMarkers.phonemeClose && TextMarkers.isMarker($0) } == true
     }
 }
 

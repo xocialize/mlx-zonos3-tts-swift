@@ -67,6 +67,15 @@ public final class WeightFile {
         eval(Array(t.values) + w.values.flatMap { [$0.w] + [$0.scales, $0.biases].compactMap { $0 } })
     }
 
+    /// Append rows to a table (the extra text rows, a file of their own).
+    func append(_ rows: MLXArray, to name: String) throws {
+        let old = try table(name)
+        guard rows.ndim == 2, rows.shape[1] == old.shape[1] else { throw Zonos3Error.invalid("\(name): rows of shape \(rows.shape) for a table of \(old.shape)") }
+        let joined = concatenated([old, rows.asType(.float32)], axis: 0)
+        eval(joined)
+        t[name] = joined
+    }
+
     public func table(_ name: String) throws -> MLXArray {
         guard let a = t[name] else { throw Zonos3Error.missing(name) }
         return a
@@ -81,6 +90,8 @@ public final class WeightFile {
 public struct CheckpointConfig {
     public let root: URL
     private let files: [String: [String: Any]]
+    /// The `text` tables (extra text rows, languages, short texts); nil in a checkpoint converted before them.
+    public let text: TextTables?
 
     public init(directory: URL) throws {
         root = directory
@@ -89,6 +100,7 @@ public struct CheckpointConfig {
             throw Zonos3Error.invalid("config.json: no files table")
         }
         self.files = files
+        text = try doc["text"].map { try JSONDecoder().decode(TextTables.self, from: JSONSerialization.data(withJSONObject: $0)) }
     }
     public func has(_ file: String) -> Bool { files[file] != nil }
     public func meta(_ file: String) throws -> [String: Any] {

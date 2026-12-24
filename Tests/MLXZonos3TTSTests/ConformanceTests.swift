@@ -101,7 +101,7 @@ final class MaterializationConformanceTests: XCTestCase {
         let sources = Zonos3Configuration().weightSources
         XCTAssertEqual(sources.map(\.role), ["checkpoint"])
         XCTAssertEqual(sources.first?.repo, "mlx-community/ZONOS3-Mini-swift-ptq")
-        XCTAssertEqual(sources.first?.revision, "a95067477f04c1feff6c3a16a431a7e409bee72a")
+        XCTAssertEqual(sources.first?.revision, "6cfab0bb03478def1ac81efdf01735b96679417c")
         XCTAssertNotEqual(Zonos3Configuration.repo, "mlx-community/ZONOS3-Mini", "that repository is mlx-audio's conversion, a different layout")
         XCTAssertTrue(Zonos3Configuration.isPublished)
         XCTAssertEqual(Zonos3Configuration(revision: "abc").weightSources.first?.revision, "abc")
@@ -109,7 +109,7 @@ final class MaterializationConformanceTests: XCTestCase {
 
     /// Every file the pipeline opens with the small decoder is downloaded; the 2.2 GB full decoder is not.
     func testDeclaredFilesMatchTheCheckpointLayout() {
-        let layout = ["config.json", "tokenizer.json", "voices.json", "lm/model.safetensors", "codec/model.safetensors", "speaker_encoder/model.safetensors"]
+        let layout = ["config.json", "tokenizer.json", "voices.json", "lm/model.safetensors", "lm/text_rows.safetensors", "codec/model.safetensors", "speaker_encoder/model.safetensors"]
         for file in layout {
             XCTAssertTrue(Zonos3Configuration.files.contains { WeightSourceProbe.matches(path: file, glob: $0) }, "not downloaded: \(file)")
         }
@@ -125,7 +125,7 @@ final class MaterializationConformanceTests: XCTestCase {
         try Data().write(to: dir.appendingPathComponent(Zonos3Configuration.probe))
         XCTAssertTrue(c.missingWeightSources(storeRoot: nil).isEmpty)
         XCTAssertEqual(c.resolvedDirectory(storeRoot: nil), dir)
-        XCTAssertEqual(c.prewarmPaths.map(\.lastPathComponent), ["model.safetensors", "model.safetensors"])
+        XCTAssertEqual(c.prewarmPaths.map(\.lastPathComponent), ["model.safetensors", "text_rows.safetensors", "model.safetensors"])
     }
 
     func testCodableExcludesEnvironmentURLs() throws {
@@ -203,7 +203,7 @@ final class RequestPlaneTests: XCTestCase {
         XCTAssertNil(plan.speakingRate); XCTAssertNil(plan.loudnessLUFS); XCTAssertNil(plan.fmaxHz)
         let o = plan.options
         XCTAssertEqual(o.sampling.repetitionPenalty, 2.4); XCTAssertEqual(o.sampling.repetitionWindow, 96); XCTAssertEqual(o.sampling.repetitionCodebooks, 6)
-        XCTAssertEqual(o.silencePrefillFrames, 3)
+        XCTAssertNil(o.silencePrefillFrames, "3, or 0 after a start marker (Zonos3TTS.prompt)")
     }
 
     func testPlanReadsTheMetaDataPlane() throws {

@@ -107,3 +107,32 @@ word but the first had its timing before playback reached it (median 1.7 s ahead
 arrived 0.01–0.14 s after its start in 10 takes. Delay playback by ~150 ms, or start the mouth on the first chunk.
 
 Aligner speed for reference (Python, warm): 34 ms per 5 s line (bf16), 37 ms (8-bit).
+
+## Text update (0.3.0, 2026-12-23, AB-T-0780)
+
+M5 Max, one cloned voice (Roxy's clip), seeds 0–3, this port and upstream's MLX runtime (`afa8e4b`) side by side; the seeds
+do not correspond. Whisper-large-v3-turbo transcripts.
+
+**Short texts** ("Yes.", "Stop!", "Hello?", "Thank you.", "Tuesday."; 20 takes per cell), word error:
+
+| | filler and cut (default with a language) | generated alone |
+|---|---|---|
+| this port | 0.00 (all cut at a silence, first attempt) | 5.4 – 8.3 per line: the takes run on into invented words |
+| upstream | 0.00 | 0.8 – 6.8 per line |
+
+**Pause markers**: longest gap inside the take (50 ms windows, 25 dB under the peak), mean of 12 takes over 3 lines:
+
+| | no marker | 0.5 s marker | 2 s marker |
+|---|---|---|---|
+| this port | 0.21 s | 0.34 s | 0.49 s |
+| upstream | 0.20 s | 0.35 s | 0.52 s |
+
+The markers lengthen a pause but fall well short of their nominal seconds, in upstream's runtime as here.
+
+Other languages, one word each ("Merci.", "Danke.", "Gracias.", "ありがとう。", "谢谢。"; 3 seeds, English reference voice): all 15
+cut at a silence on the first attempt, 13 transcribed exactly (one German and one Japanese take not).
+
+**Normalizer memory**: 56 MB after the first English text, 118 MB after five languages, 560 MB once all 43 were used. The
+process keeps it, also after the package unloads (declared resident raised from 1.75 to 1.9 GB).
+
+Scripts: `Tools/text/` (upstream takes, scoring, line lists) and `zonos3-gates --synth … --language en [--no-short]`.
